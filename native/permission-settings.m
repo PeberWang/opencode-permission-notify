@@ -7,6 +7,8 @@
 //   默认 —— 用户没改过，台账里最近一次判定也没有宿主规则参与；
 //   用户改过 —— settings.json 的 permissionClasses 里有这一类；
 //   跟随宿主 —— 用户没改过，而台账里这一类最近一次判定是宿主规则决定的。
+// 最右一列「案头交办时」：只对案头交办（标题以 🦞 开头）的会话生效，选「同左」就和普通会话一样；
+//   选了档位就写进 settings.json 的 handoffClasses。PM 代管时可以少问人，这是第二阶段的调节。
 // 点选即写回 settings.json（原子替换），插件每次判定都会重读，不用重启 OpenCode。
 // 界面中英双语：settings.json 的 uiLanguage（"zh" / "en"）优先，没有就跟随系统首选语言；右下角可切换。
 // 只写插件自己的设置文件，不碰 opencode.jsonc。
@@ -40,6 +42,10 @@ static void initTables(void) {
             @"header.class" : @"类",
             @"header.tier" : @"档位",
             @"header.source" : @"来源",
+            @"header.handoff" : @"案头交办时",
+            @"header.handoff.tip" : @"只对案头交办（🦞）的会话生效；选「同左」就和普通会话一样",
+            @"handoff.follow" : @"同左",
+            @"status.handoff.saved" : @"已保存：案头交办时，类 %@ → %@",
             @"class.format" : @"类 %@ · %@",
             @"class1.name" : @"不可逆或越界",
             @"class1.desc" : @"删除、sudo、凭证与密钥、对外发布、项目外写入、判不清归属",
@@ -75,6 +81,10 @@ static void initTables(void) {
             @"header.class" : @"Class",
             @"header.tier" : @"Tier",
             @"header.source" : @"Source",
+            @"header.handoff" : @"In a Docket handoff",
+            @"header.handoff.tip" : @"Applies only to Docket handoff sessions (🦞); Same as left treats them like any session",
+            @"handoff.follow" : @"Same as left",
+            @"status.handoff.saved" : @"Saved: in a Docket handoff, class %@ → %@",
             @"class.format" : @"Class %@ · %@",
             @"class1.name" : @"Irreversible or out of bounds",
             @"class1.desc" : @"Deletes, sudo, credentials and keys, publishing, writes outside the project, unclear ownership",
@@ -131,8 +141,8 @@ static NSMutableDictionary *readSettings(void) {
     return [obj isKindOfClass:[NSMutableDictionary class]] ? obj : [NSMutableDictionary dictionary];
 }
 
-static NSDictionary *userClasses(void) {
-    id raw = readSettings()[@"permissionClasses"];
+static NSDictionary *classesAt(NSString *key) {
+    id raw = readSettings()[key];
     if (![raw isKindOfClass:[NSDictionary class]]) return @{};
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (NSString *key in raw) {
@@ -140,6 +150,15 @@ static NSDictionary *userClasses(void) {
         if ([value isKindOfClass:[NSString class]] && [kTiers containsObject:value]) out[key] = value;
     }
     return out;
+}
+
+static NSDictionary *userClasses(void) {
+    return classesAt(@"permissionClasses");
+}
+
+/** 「案头交办时」一列：只存用户显式选过档位的类 */
+static NSDictionary *handoffClasses(void) {
+    return classesAt(@"handoffClasses");
 }
 
 /** 改设置文件里的某些键，保留其他键；写临时文件再改名，插件不会读到半截 */
@@ -159,16 +178,21 @@ static BOOL writeSettings(void (^mutate)(NSMutableDictionary *settings)) {
     return rename(tmp.fileSystemRepresentation, gSettingsPath.fileSystemRepresentation) == 0;
 }
 
-/** 只改 permissionClasses */
-static BOOL writeClass(NSString *cls, NSString *tier) {
+/** 只改 key（permissionClasses 或 handoffClasses）下的一类；tier 为 nil 表示删掉这一类 */
+static BOOL writeClassAt(NSString *key, NSString *cls, NSString *tier) {
     return writeSettings(^(NSMutableDictionary *settings) {
-        NSMutableDictionary *classes = [settings[@"permissionClasses"] isKindOfClass:[NSDictionary class]]
-                                           ? [settings[@"permissionClasses"] mutableCopy]
+        NSMutableDictionary *classes = [settings[key] isKindOfClass:[NSDictionary class]]
+                                           ? [settings[key] mutableCopy]
                                            : [NSMutableDictionary dictionary];
         if (tier) classes[cls] = tier;
         else [classes removeObjectForKey:cls];
-        settings[@"permissionClasses"] = classes;
+        if (classes.count) settings[key] = classes;
+        else [settings removeObjectForKey:key];
     });
+}
+
+static BOOL writeClass(NSString *cls, NSString *tier) {
+    return writeClassAt(@"permissionClasses", cls, tier);
 }
 
 // ---------- 语言：settings.json 的 uiLanguage（"zh" / "en"）优先，缺省或不合法时跟随系统首选语言 ----------
@@ -232,9 +256,10 @@ static NSArray<NSString *> *sourceText(NSString *lang, NSString *source, NSDicti
  * 一行的状态：选中的档位、来源、说明。
  * label / detail 固定中文，--print 的输出不随界面语言变；ui_label / ui_detail 是当前界面语言的版本。
  */
-static NSDictionary *rowState(NSDictionary *cls, NSDictionary *user, NSDictionary *last) {
+static NSDictionary *rowState(NSDictionary *cls, NSDictionary *user, NSDictionary *handoff, NSDictionary *last) {
     NSString *cid = cls[@"id"];
     NSString *explicitTier = user[cid];
+    NSString *handoffTier = handoff[cid];
     NSDictionary *row = last[cid];
     NSString *source = explicitTier ? @"user" : [row[@"source"] isEqual:@"host"] ? @"host" : @"default";
     NSArray *fixed = sourceText(@"zh", source, row);
@@ -244,7 +269,9 @@ static NSDictionary *rowState(NSDictionary *cls, NSDictionary *user, NSDictionar
         @"tier" : explicitTier ?: cls[@"tier"],
         @"source" : source,
         @"label" : fixed[0],
-        @"ui_label" : shown[0]
+        @"ui_label" : shown[0],
+        // 案头交办时：显式选过就是那一档，否则「同左」（follow），和普通会话一样
+        @"handoff_tier" : handoffTier ?: @"follow"
     } mutableCopy];
     if (fixed.count > 1) {
         out[@"detail"] = fixed[1];
@@ -255,9 +282,10 @@ static NSDictionary *rowState(NSDictionary *cls, NSDictionary *user, NSDictionar
 
 static NSArray<NSDictionary *> *allStates(void) {
     NSDictionary *user = userClasses();
+    NSDictionary *handoff = handoffClasses();
     NSDictionary *last = lastDecisions();
     NSMutableArray *out = [NSMutableArray array];
-    for (NSDictionary *cls in kClasses) [out addObject:rowState(cls, user, last)];
+    for (NSDictionary *cls in kClasses) [out addObject:rowState(cls, user, handoff, last)];
     return out;
 }
 
@@ -268,6 +296,7 @@ static NSArray<NSDictionary *> *allStates(void) {
 @property(nonatomic, strong) NSArray<NSButton *> *radios;
 @property(nonatomic, strong) NSTextField *source;
 @property(nonatomic, strong) NSButton *reset;
+@property(nonatomic, strong) NSPopUpButton *handoff;
 @end
 
 @implementation Row
@@ -369,8 +398,15 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     }
     CGFloat col3 = MAX(sourceWidth + 8, resetWidth);
 
-    CGFloat x1 = margin, x2 = x1 + col1 + gap, x3 = x2 + col2 + gap;
-    CGFloat width = x3 + col3 + margin;
+    // 第四列：案头交办时，「同左」加三档的下拉
+    NSArray<NSString *> *handoffTitles = @[ T(@"handoff.follow"), T(@"tier.human"), T(@"tier.pm"), T(@"tier.silent") ];
+    NSPopUpButton *probePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [probePopup addItemsWithTitles:handoffTitles];
+    [probePopup sizeToFit];
+    CGFloat col4 = MAX(probePopup.frame.size.width + 8, textWidth(T(@"header.handoff"), [NSFont boldSystemFontOfSize:12]) + 4);
+
+    CGFloat x1 = margin, x2 = x1 + col1 + gap, x3 = x2 + col2 + gap, x4 = x3 + col3 + gap;
+    CGFloat width = x4 + col4 + margin;
 
     // 底栏：左边状态说明（最多三行），右边语言切换
     NSSegmentedControl *language = [NSSegmentedControl segmentedControlWithLabels:@[ T(@"language.system"), @"中文", @"English" ]
@@ -394,11 +430,13 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     next.origin = NSMakePoint(frame.origin.x, NSMaxY(frame) - next.size.height);   // 左上角不动
     [self.window setFrame:next display:YES];
 
-    NSArray *headers = @[ @[ T(@"header.class"), @(x1), @(col1) ], @[ T(@"header.tier"), @(x2), @(col2) ], @[ T(@"header.source"), @(x3), @(col3) ] ];
+    NSArray *headers = @[ @[ T(@"header.class"), @(x1), @(col1) ], @[ T(@"header.tier"), @(x2), @(col2) ], @[ T(@"header.source"), @(x3), @(col3) ],
+                          @[ T(@"header.handoff"), @(x4), @(col4) ] ];
     for (NSArray *h in headers) {
         NSTextField *field = label(@"", 12, YES, NSColor.secondaryLabelColor);
         setText(field, h[0]);
         field.frame = NSMakeRect([h[1] doubleValue], height - 36, [h[2] doubleValue], 18);
+        if ([h[0] isEqual:T(@"header.handoff")]) field.toolTip = T(@"header.handoff.tip");
         [content addSubview:field];
     }
 
@@ -456,11 +494,22 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
         reset.identifier = [NSString stringWithFormat:@"class%@-reset", cid];
         [content addSubview:reset];
 
+        NSPopUpButton *handoff = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(x4 - 2, mid - 13, col4, 26) pullsDown:NO];
+        [handoff addItemsWithTitles:handoffTitles];
+        handoff.target = self;
+        handoff.action = @selector(handoffPicked:);
+        handoff.tag = (NSInteger)i;
+        handoff.identifier = [NSString stringWithFormat:@"class%@-handoff", cid];
+        handoff.toolTip = T(@"header.handoff.tip");
+        [handoff setAccessibilityLabel:[NSString stringWithFormat:@"%@ %@", T(@"header.handoff"), nameText]];
+        [content addSubview:handoff];
+
         Row *row = [Row new];
         row.cls = cid;
         row.radios = radios;
         row.source = source;
         row.reset = reset;
+        row.handoff = handoff;
         [self.rows addObject:row];
     }
 
@@ -491,6 +540,8 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
         setText(row.source, state[@"ui_label"]);
         row.source.toolTip = state[@"ui_detail"] ?: state[@"ui_label"];
         row.reset.enabled = [state[@"source"] isEqual:@"user"];
+        NSUInteger handoffIndex = [@[ @"follow", @"human", @"pm", @"silent" ] indexOfObject:state[@"handoff_tier"]];
+        [row.handoff selectItemAtIndex:handoffIndex == NSNotFound ? 0 : (NSInteger)handoffIndex];
     }
     setText(self.status, self.notice ?: [NSString stringWithFormat:T(@"status.idle"), gSettingsPath]);
 }
@@ -500,6 +551,16 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     NSString *cls = kClasses[i][@"id"];
     BOOL ok = writeClass(cls, kTiers[t]);
     self.notice = ok ? [NSString stringWithFormat:T(@"status.saved"), cls, kTiers[t], gSettingsPath]
+                     : [NSString stringWithFormat:T(@"status.failed"), gSettingsPath];
+    [self refresh];
+}
+
+- (void)handoffPicked:(NSPopUpButton *)sender {
+    NSString *cls = kClasses[(NSUInteger)sender.tag][@"id"];
+    NSInteger index = sender.indexOfSelectedItem;
+    NSString *tier = index <= 0 ? nil : kTiers[(NSUInteger)index - 1];
+    BOOL ok = writeClassAt(@"handoffClasses", cls, tier);
+    self.notice = ok ? [NSString stringWithFormat:T(@"status.handoff.saved"), cls, tier ?: T(@"handoff.follow")]
                      : [NSString stringWithFormat:T(@"status.failed"), gSettingsPath];
     [self refresh];
 }

@@ -61,27 +61,36 @@ OpenCode publishes it. There are six classes and three tiers:
 | 5 | Read inside the project | silent |
 | 6 | No side effects (queries, listing, reading OpenCode config) | silent |
 
-`human` shows the panel and waits; `pm` is meant for an external reviewer (not
-wired up yet, so it is allowed and logged as `pm-offline`); `silent` is allowed
-and logged.
+`human` shows the panel and waits; `pm` is allowed and logged for the reviewer,
+OpenClaw Docket, which reads the ledger and puts what was allowed in a handoff to
+that handoff's project manager (it is logged as `pm-online` while Docket's heartbeat
+is fresh, `pm-offline` otherwise); `silent` is allowed and logged.
+
+**In a Docket handoff.** A session whose title starts with 🦞 is a Docket handoff.
+The settings window has a second column, *In a Docket handoff*, for these sessions
+only: leave a class on *Same as left* and it is decided like any session, or pick a
+tier to delegate more (or less) while Docket's PM manages the work, for example
+class 1 human and classes 2 to 4 pm. Outside a handoff nobody reviews `pm`, so a
+class 1 request that a host `allow` lowered to `pm` asks a human there.
 
 How this combines with the `permissions` in `opencode.jsonc`:
 
 1. A host `deny` always wins; the plugin never loosens it.
-2. A tier you set explicitly overrides a host `ask` (and `allow`).
-3. Otherwise a host `allow` moves the class one tier lighter, and a host `ask` goes to a human.
-4. With no matching host rule, the default tier applies.
+2. In a Docket handoff, a tier you set in the *In a Docket handoff* column comes next.
+3. A tier you set explicitly overrides a host `ask` (and `allow`).
+4. Otherwise a host `allow` moves the class one tier lighter, and a host `ask` goes to a human.
+5. With no matching host rule, the default tier applies.
 
 Settings (only the classes you changed are stored):
 `~/Library/Application Support/opencode/permission-notify/settings.json`,
-e.g. `{"permissionClasses": {"3": "silent"}}`. Edit it with the settings window
+e.g. `{"permissionClasses": {"3": "silent"}, "handoffClasses": {"4": "pm"}}`. Edit it with the settings window
 (`/permission-classes` in OpenCode, or run `bin/permission-settings`); changes
 apply to the next request without restarting OpenCode.
 
 Decision ledger (JSONL, one line per decision):
 `~/Library/Application Support/opencode/permission-notify/ledger.jsonl`.
 Fields include `ts`, `session`, `action`, `resources`, `host_effect`, `host_rule`,
-`class`, `source` (`default` / `user` / `host`), `tier`, `reason`, `why`, `effect`.
+`class`, `source` (`default` / `user` / `host` / `handoff`), `tier`, `handoff` (true in a Docket handoff), `reason`, `why`, `effect`.
 See `HANDOFF.md` for the full list.
 
 ## Configuration

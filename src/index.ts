@@ -74,7 +74,8 @@ const LOCK_DIR = join(tmpdir(), "opencode-permission-notify")
 const LOG_FILE = process.env.PERMISSION_NOTIFY_LOG ?? join(INSTALL_DIR, "notify.log")
 /** 判定台账（JSONL，一次判定一行） */
 const LEDGER = process.env.PERMISSION_NOTIFY_LEDGER ?? join(INSTALL_DIR, "ledger.jsonl")
-/** 插件自己的设置：{"permissionClasses": {"1": "human", ...}}，只存用户显式改过的类 */
+/** 插件自己的设置：{"permissionClasses": {"1": "human", ...}, "handoffClasses": {...}}，只存用户显式改过的类；
+ *  handoffClasses 只对案头交办（标题以 🦞 开头）的会话生效 */
 const SETTINGS = process.env.PERMISSION_NOTIFY_SETTINGS ?? join(INSTALL_DIR, "settings.json")
 /** 「总是允许」存下的授权；/permissions 可查看与撤销 */
 const GRANTS = process.env.PERMISSION_NOTIFY_GRANTS ?? join(INSTALL_DIR, "grants.json")
@@ -126,7 +127,9 @@ function record(entry: Record<string, unknown>) {
 
 type Lang = "zh" | "en"
 
-let settingsCache: { mtime: number; classes: Partial<Record<ClassID, Tier>>; lang?: Lang } | undefined
+let settingsCache:
+  | { mtime: number; classes: Partial<Record<ClassID, Tier>>; handoff: Partial<Record<ClassID, Tier>>; lang?: Lang }
+  | undefined
 
 function readSettings() {
   try {
@@ -134,7 +137,7 @@ function readSettings() {
     if (settingsCache?.mtime === mtime) return settingsCache
     const raw = JSON.parse(readFileSync(SETTINGS, "utf8"))
     const lang = raw.uiLanguage === "zh" || raw.uiLanguage === "en" ? (raw.uiLanguage as Lang) : undefined
-    settingsCache = { mtime, classes: parseClasses(raw.permissionClasses), lang }
+    settingsCache = { mtime, classes: parseClasses(raw.permissionClasses), handoff: parseClasses(raw.handoffClasses), lang }
     return settingsCache
   } catch {
     return undefined
@@ -143,6 +146,15 @@ function readSettings() {
 
 function userClasses(): Partial<Record<ClassID, Tier>> {
   return readSettings()?.classes ?? {}
+}
+
+function handoffClasses(): Partial<Record<ClassID, Tier>> {
+  return readSettings()?.handoff ?? {}
+}
+
+/** 案头交办的会话：标题以 🦞 开头（案头建会话时加上，收件箱也靠它）；查不到会话时为 undefined */
+function isHandoff(info: SessionInfo | undefined): boolean | undefined {
+  return info ? info.title.trim().startsWith("🦞") : undefined
 }
 
 /** 系统首选语言：只查一次（GUI 启动的进程往往没有 LANG，问 defaults 最准） */
@@ -485,7 +497,16 @@ async function judge(ctx: any, event: any): Promise<Outcome> {
   const match = rules ? hostMatch(rules, event.action, resources) : undefined
   const hostEffect: Effect = event.effect
   const online = pmOnline()
-  const resolution: Resolution = resolve({ cls: classified.cls, user: userClasses(), hostEffect, hostMatched: !!match, pmOnline: online })
+  const handoff = isHandoff(info)
+  const resolution: Resolution = resolve({
+    cls: classified.cls,
+    user: userClasses(),
+    hostEffect,
+    hostMatched: !!match,
+    pmOnline: online,
+    handoff,
+    handoffUser: handoffClasses(),
+  })
   const who = describeWho(info, event.sessionID, event.agent)
   if (call) call.judged += 1
 
@@ -509,6 +530,7 @@ async function judge(ctx: any, event: any): Promise<Outcome> {
       reason: classified.reason,
       why: resolution.why,
       ...(resolution.fallback ? { fallback: resolution.fallback } : {}),
+      ...(handoff ? { handoff: true } : {}),
     },
   }
 

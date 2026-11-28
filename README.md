@@ -63,7 +63,7 @@ OpenCode publishes it. There are six classes and three tiers:
 
 `human` shows the panel and waits; `silent` is allowed and logged. `pm` hands the
 request to OpenClaw Docket's project manager, and only in a Docket handoff (a
-session whose title starts with 🦞); in any other session there is no PM and you
+session Docket opened, marked in its metadata, or one titled with 🦞 by the inbox convention); in any other session there is no PM and you
 are asked:
 
 - classes 2 to 4 are allowed and logged, and the PM reviews them when it verifies the run;

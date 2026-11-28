@@ -148,9 +148,10 @@ function userClasses(): Partial<Record<ClassID, Tier>> {
   return readSettings()?.classes ?? {}
 }
 
-/** 案头交办的会话：标题以 🦞 开头（案头建会话时加上，收件箱也靠它）；查不到会话时为 undefined */
+/** 案头交办的会话：Docket 建会话时在 metadata 里留的 docket 标记；没有标记时，标题以 🦞 开头
+ *  （opencode-dispatch 与收件箱的约定，旧交办都是这样）也算。查不到会话时为 undefined */
 function isHandoff(info: SessionInfo | undefined): boolean | undefined {
-  return info ? info.title.trim().startsWith("🦞") : undefined
+  return info ? info.docket === true || info.title.trim().startsWith("🦞") : undefined
 }
 
 /** 系统首选语言：只查一次（GUI 启动的进程往往没有 LANG，问 defaults 最准） */
@@ -251,6 +252,8 @@ const sessions = new Map<string, { at: number; info?: SessionInfo }>()
 interface SessionInfo {
   title: string
   directory?: string
+  /** OpenClaw Docket marks the sessions it opens for a handoff: metadata.docket.handoff */
+  docket?: boolean
 }
 
 interface Outcome {
@@ -292,7 +295,7 @@ async function sessionInfo(ctx: any, sessionID: string): Promise<SessionInfo | u
   try {
     const raw: any = await ctx.session.get({ sessionID })
     const s = raw?.data ?? raw
-    const info = { title: String(s?.title ?? ""), directory: s?.location?.directory }
+    const info = { title: String(s?.title ?? ""), directory: s?.location?.directory, docket: !!s?.metadata?.docket }
     sessions.set(sessionID, { at: Date.now(), info })
     return info
   } catch (error) {

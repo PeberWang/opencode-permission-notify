@@ -1,7 +1,7 @@
 // permission-settings — 授权分级设置窗口：案头 PM 代管时的规则
 //
 // 用法:
-//   permission-settings [--settings <settings.json>] [--host-rules <host-rules.json>] [--print]
+//   permission-settings [--settings <settings.json>] [--host-rules <host-rules.json>] [--icon <icns>] [--print]
 //
 // 两层规则（2026-11-27 定）。你直接用编程代理时，只照它自己的规则；这个窗口不改那一层。
 // 六行，每行：
@@ -512,6 +512,10 @@ int main(int argc, const char *argv[]) {
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // The app that opens the window may lend its icon for the Dock (Docket passes its own); else the default.
+        NSString *icon = argValue(args, @"--icon");
+        NSImage *image = icon ? [[NSImage alloc] initWithContentsOfFile:icon] : nil;
+        if (image) NSApp.applicationIconImage = image;
         Controller *controller = [Controller new];
         controller.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 900, 500)
                                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable

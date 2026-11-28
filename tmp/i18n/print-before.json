@@ -1,0 +1,40 @@
+[
+  {
+    "class" : "1",
+    "detail" : "跟随宿主（最近一次：shell pkill * ask → human）",
+    "label" : "跟随宿主 · 最近 ask → human",
+    "source" : "host",
+    "tier" : "human"
+  },
+  {
+    "class" : "2",
+    "label" : "用户改过",
+    "source" : "user",
+    "tier" : "silent"
+  },
+  {
+    "class" : "3",
+    "label" : "用户改过",
+    "source" : "user",
+    "tier" : "silent"
+  },
+  {
+    "class" : "4",
+    "label" : "用户改过",
+    "source" : "user",
+    "tier" : "silent"
+  },
+  {
+    "class" : "5",
+    "label" : "默认",
+    "source" : "default",
+    "tier" : "silent"
+  },
+  {
+    "class" : "6",
+    "detail" : "跟随宿主（最近一次：question * allow → silent）",
+    "label" : "跟随宿主 · 最近 allow → silent",
+    "source" : "host",
+    "tier" : "silent"
+  }
+]

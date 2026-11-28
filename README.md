@@ -61,9 +61,15 @@ OpenCode publishes it. There are six classes and three tiers:
 | 5 | Read inside the project | silent |
 | 6 | No side effects (queries, listing, reading OpenCode config) | silent |
 
-`human` shows the panel and waits; `pm` is meant for an external reviewer (not
-wired up yet, so it is allowed and logged as `pm-offline`); `silent` is allowed
-and logged.
+`human` shows the panel and waits; `silent` is allowed and logged. `pm` hands the
+request to OpenClaw Docket's project manager, and only in a Docket handoff (a
+session whose title starts with 🦞); in any other session there is no PM and you
+are asked:
+
+- classes 2 to 4 are allowed and logged, and the PM reviews them when it verifies the run;
+- class 1 is irreversible, so it is held: Docket's PM decides first (allow or reject),
+  and when it is unsure, does not answer within two minutes or Docket is offline,
+  the panel asks you.
 
 How this combines with the `permissions` in `opencode.jsonc`:
 

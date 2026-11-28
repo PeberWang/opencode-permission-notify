@@ -132,9 +132,9 @@ test("方案 A：类 1 经通配 allow 降到 pm、案头离线时转人工；�
   assert.equal(offline.fallback, "class1-pm-offline")
   assert.match(offline.why, /案头离线，类 1 转人工/)
 
-  // 在线 → 仍是 pm，没有兜底标记
+  // 在线 → 仍是 pm，没有兜底标记，但类 1 要 PM 先判断
   const online = resolve({ cls: "1", user: {}, hostEffect: "allow", hostMatched: true, pmOnline: true })
-  assert.deepEqual([online.tier, online.fallback], ["pm", undefined])
+  assert.deepEqual([online.tier, online.fallback, online.pmDecides], ["pm", undefined, true])
 
   // 类 2、3、4 落到 pm 时离线照旧（pm，交给调用方按 pm-offline 放行）
   for (const c of ["2", "3", "4"] as const) {
@@ -144,14 +144,38 @@ test("方案 A：类 1 经通配 allow 降到 pm、案头离线时转人工；�
   const shell3 = resolve({ cls: "3", user: { "3": "pm" }, hostEffect: "allow", hostMatched: true, pmOnline: false })
   assert.deepEqual([shell3.tier, shell3.fallback], ["pm", undefined])
 
-  // 用户显式把类 1 设为 silent（或 pm）：以用户为准，不兜底，来源 user
+  // 用户显式把类 1 设为 silent：以用户为准，不兜底，来源 user
   const silent = resolve({ cls: "1", user: { "1": "silent" }, hostEffect: "allow", hostMatched: true, pmOnline: false })
   assert.deepEqual([silent.tier, silent.source, silent.fallback], ["silent", "user", undefined])
+  // 显式设为 pm 也是交给 PM：案头不在线就没有 PM，问人
   const pm = resolve({ cls: "1", user: { "1": "pm" }, hostEffect: "allow", hostMatched: true, pmOnline: false })
-  assert.deepEqual([pm.tier, pm.source, pm.fallback], ["pm", "user", undefined])
+  assert.deepEqual([pm.tier, pm.source, pm.fallback], ["human", "user", "class1-pm-offline"])
 
   // 兜底不放宽 deny
   assert.equal(resolve({ cls: "1", user: {}, hostEffect: "deny", hostMatched: true, pmOnline: false }).tier, "deny")
+})
+
+test("pm 档：案头交办里交给 PM，普通会话里问人；类 1 要 PM 先判断，其余先放行后复核", () => {
+  const user = { "1": "pm", "2": "pm", "3": "pm", "4": "pm" } as const
+  for (const c of ["1", "2", "3", "4"] as const) {
+    const ordinary = resolve({ cls: c, user, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: false })
+    assert.deepEqual([ordinary.tier, ordinary.fallback], ["human", "pm-not-handoff"], c)
+    assert.match(ordinary.why, /不是案头交办/)
+  }
+  const one = resolve({ cls: "1", user, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: true })
+  assert.deepEqual([one.tier, one.pmDecides], ["pm", true])
+  for (const c of ["2", "3", "4"] as const) {
+    const r = resolve({ cls: c, user, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: true })
+    assert.deepEqual([r.tier, r.pmDecides], ["pm", undefined], c)
+  }
+  // 案头离线：类 2–4 照旧放行（回来再复核），类 1 问人
+  assert.equal(resolve({ cls: "3", user, hostEffect: "allow", hostMatched: true, pmOnline: false, handoff: true }).tier, "pm")
+  assert.equal(resolve({ cls: "1", user, hostEffect: "allow", hostMatched: true, pmOnline: false, handoff: true }).tier, "human")
+  // human 与 silent 不分会话
+  assert.equal(resolve({ cls: "1", user: { "1": "human" }, hostEffect: "allow", hostMatched: true, handoff: true }).tier, "human")
+  assert.equal(resolve({ cls: "4", user: { "4": "silent" }, hostEffect: "allow", hostMatched: true, handoff: false }).tier, "silent")
+  // 宿主 deny 放不开
+  assert.equal(resolve({ cls: "3", user, hostEffect: "deny", hostMatched: true, handoff: true }).tier, "deny")
 })
 
 test("设置解析只收合法项；弹窗正文不超过四行", () => {

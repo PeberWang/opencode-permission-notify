@@ -37,7 +37,8 @@ import {
  * 在 permission evaluate 钩子里、请求发布之前判定一次（覆盖服务端上的所有会话）：
  * 先归类（classes.ts），再与用户设置、宿主规则合成出档位：
  * - silent：直接放行；
- * - pm：交给案头；案头不在线时放行并标注 pm-offline；
+ * - pm：交给案头 PM（只在案头交办的会话里，普通会话里转人工）：类 2–4 放行并留痕、事后复核；
+ *   类 1 先停下请 PM 判断（pending 里 reviewer 为 pm），PM 拿不准或 PM_DECIDE_S 秒内没答再弹窗问人；
  * - human：钩子就地等人——右上角弹窗，同一会话同一类的请求合并成一批问一次；
  * - 宿主 deny：照旧拒绝，插件不放宽。
  * 每次判定写一行台账（JSONL），字段见 HANDOFF.md。
@@ -85,6 +86,8 @@ const REPLIES = process.env.PERMISSION_NOTIFY_REPLIES ?? join(INSTALL_DIR, "repl
 /** 案头心跳：案头在线时定期刷新这个文件的修改时间，超过 PM_TTL_S 秒没刷新就算离线 */
 const PM_HEARTBEAT = process.env.PERMISSION_NOTIFY_PM_HEARTBEAT ?? join(INSTALL_DIR, "pm-online")
 const PM_TTL_S = Number(process.env.PERMISSION_NOTIFY_PM_TTL_S ?? 60)
+/** 类 1 交给 PM 时，等 PM 判断的秒数；超时就弹窗问人 */
+const PM_DECIDE_S = Number(process.env.PERMISSION_NOTIFY_PM_DECIDE_S ?? 120)
 
 const BATCH_WINDOW_MS = Number(process.env.PERMISSION_NOTIFY_BATCH_MS ?? 600)
 const ASK_TIMEOUT_S = Number(process.env.PERMISSION_NOTIFY_ASK_TIMEOUT_S ?? 300)
@@ -143,6 +146,11 @@ function readSettings() {
 
 function userClasses(): Partial<Record<ClassID, Tier>> {
   return readSettings()?.classes ?? {}
+}
+
+/** 案头交办的会话：标题以 🦞 开头（案头建会话时加上，收件箱也靠它）；查不到会话时为 undefined */
+function isHandoff(info: SessionInfo | undefined): boolean | undefined {
+  return info ? info.title.trim().startsWith("🦞") : undefined
 }
 
 /** 系统首选语言：只查一次（GUI 启动的进程往往没有 LANG，问 defaults 最准） */
@@ -267,6 +275,8 @@ interface Answer {
 interface Batch {
   id: string
   key: string
+  /** pm：先请案头 PM 判断，拿不准或超时再问人；缺省直接问人 */
+  reviewer?: "pm"
   session: string
   who: string
   cls: ClassID
@@ -336,13 +346,43 @@ function ask(
   })
 }
 
-function readReply(batchID: string): { decision: Reply; by: string } | undefined {
+function readReply(batchID: string): { decision: Reply; by: string } | { escalate: true } | undefined {
   const file = join(REPLIES, `${batchID}.json`)
   try {
     const body = JSON.parse(readFileSync(file, "utf8"))
     unlinkSync(file)
     if (DECISIONS.includes(body.decision)) return { decision: body.decision, by: String(body.by ?? "docket") }
+    if (body.escalate === true) return { escalate: true }
   } catch {}
+  return undefined
+}
+
+function writePending(file: string, batch: Batch, what: string[], reviewer: "pm" | "person") {
+  try {
+    mkdirSync(PENDING, { recursive: true })
+    writeFileSync(file, JSON.stringify({ batch: batch.id, session: batch.session, who: batch.who, class: batch.cls, what, reviewer, created: new Date().toISOString() }))
+  } catch (error) {
+    log(`pending write failed ${batch.id}: ${error}`)
+  }
+}
+
+/** 类 1 交给 PM：等案头写回答，最多 PM_DECIDE_S 秒；PM 说拿不准（escalate）、超时或案头掉线都返回 undefined，转问人 */
+async function askPm(batch: Batch): Promise<{ decision: Reply; by: string } | undefined> {
+  const deadline = Date.now() + PM_DECIDE_S * 1000
+  while (Date.now() < deadline) {
+    const reply = readReply(batch.id)
+    if (reply && "decision" in reply) return reply
+    if (reply) {
+      log(`pm escalated batch ${batch.id}`)
+      return undefined
+    }
+    if (!pmOnline()) {
+      log(`pm went offline during batch ${batch.id}`)
+      return undefined
+    }
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  log(`pm did not decide batch ${batch.id} within ${PM_DECIDE_S}s`)
   return undefined
 }
 
@@ -351,34 +391,37 @@ async function runBatch(batch: Batch) {
   batch.open = true
   const what = batch.items.flatMap((i) => i.classified.what)
   const pendingFile = join(PENDING, `${batch.id}.json`)
-  try {
-    mkdirSync(PENDING, { recursive: true })
-    writeFileSync(pendingFile, JSON.stringify({ batch: batch.id, session: batch.session, who: batch.who, class: batch.cls, what, created: new Date().toISOString() }))
-  } catch (error) {
-    log(`pending write failed ${batch.id}: ${error}`)
+  let result: Answer | undefined
+  if (batch.reviewer === "pm") {
+    writePending(pendingFile, batch, what, "pm")
+    log(`pm batch ${batch.id} class=${batch.cls} n=${batch.items.length}`)
+    result = await askPm(batch)
   }
-  log(`ask batch ${batch.id} class=${batch.cls} n=${batch.items.length}`)
+  if (!result) {
+    writePending(pendingFile, batch, what, "person")
+    log(`ask batch ${batch.id} class=${batch.cls} n=${batch.items.length}`)
 
-  const stop = new AbortController()
-  let docket: { decision: Reply; by: string } | undefined
-  const watcher = setInterval(() => {
-    docket ??= readReply(batch.id)
-    if (docket) stop.abort()
-  }, 500)
-  let index: number
-  try {
-    index = await ask(promptBody(what, uiLang()), Math.min(batches.size - 1, 4), stop.signal)
-  } finally {
-    clearInterval(watcher)
+    const stop = new AbortController()
+    let docket: { decision: Reply; by: string } | undefined
+    const watcher = setInterval(() => {
+      const reply = readReply(batch.id)
+      if (reply && "decision" in reply) docket ??= reply
+      if (docket) stop.abort()
+    }, 500)
+    let index: number
     try {
-      unlinkSync(pendingFile)
-    } catch {}
-  }
+      index = await ask(promptBody(what, uiLang()), Math.min(batches.size - 1, 4), stop.signal)
+    } finally {
+      clearInterval(watcher)
+    }
 
-  let result: Answer
-  if (index === -3 && docket) result = docket
-  else if (index >= 0 && DECISIONS[index]) result = { decision: DECISIONS[index], by: "popup" }
-  else result = { decision: "timeout", by: index === -1 ? "timeout" : "error" }
+    if (index === -3 && docket) result = docket
+    else if (index >= 0 && DECISIONS[index]) result = { decision: DECISIONS[index], by: "popup" }
+    else result = { decision: "timeout", by: index === -1 ? "timeout" : "error" }
+  }
+  try {
+    unlinkSync(pendingFile)
+  } catch {}
 
   if (result.decision === "always") {
     const list = grants()
@@ -402,12 +445,13 @@ async function runBatch(batch: Batch) {
   batch.finish(result)
 }
 
-function newBatch(key: string, item: Item, who: string): Batch {
+function newBatch(key: string, item: Item, who: string, reviewer?: "pm"): Batch {
   let finish!: Batch["finish"]
   const done = new Promise<Answer>((resolve) => (finish = resolve))
   const batch: Batch = {
     id: `bat_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
     key,
+    reviewer,
     session: item.base.session,
     who,
     cls: item.classified.cls,
@@ -430,8 +474,8 @@ function newBatch(key: string, item: Item, who: string): Batch {
 }
 
 /** 同一会话、同一类的请求并进同一批；已经弹出的批次不再加人，等它答完再看 */
-async function enqueue(item: Item, who: string): Promise<Outcome> {
-  const key = `${item.base.session}|${item.classified.cls}`
+async function enqueue(item: Item, who: string, reviewer?: "pm"): Promise<Outcome> {
+  const key = `${item.base.session}|${item.classified.cls}${reviewer ? "|pm" : ""}`
   for (;;) {
     const current = batches.get(key)
     if (current && !current.open) {
@@ -444,7 +488,7 @@ async function enqueue(item: Item, who: string): Promise<Outcome> {
       if (hit) return finishItem(item, "allow", { note: "grant", grant: hit.id })
       continue
     }
-    return settle(newBatch(key, item, who), item)
+    return settle(newBatch(key, item, who, reviewer), item)
   }
 }
 
@@ -485,7 +529,8 @@ async function judge(ctx: any, event: any): Promise<Outcome> {
   const match = rules ? hostMatch(rules, event.action, resources) : undefined
   const hostEffect: Effect = event.effect
   const online = pmOnline()
-  const resolution: Resolution = resolve({ cls: classified.cls, user: userClasses(), hostEffect, hostMatched: !!match, pmOnline: online })
+  const handoff = isHandoff(info)
+  const resolution: Resolution = resolve({ cls: classified.cls, user: userClasses(), hostEffect, hostMatched: !!match, pmOnline: online, handoff })
   const who = describeWho(info, event.sessionID, event.agent)
   if (call) call.judged += 1
 
@@ -509,6 +554,7 @@ async function judge(ctx: any, event: any): Promise<Outcome> {
       reason: classified.reason,
       why: resolution.why,
       ...(resolution.fallback ? { fallback: resolution.fallback } : {}),
+      ...(handoff ? { handoff: true } : {}),
     },
   }
 
@@ -518,7 +564,14 @@ async function judge(ctx: any, event: any): Promise<Outcome> {
     case "silent":
       return finishItem(item, "allow")
     case "pm":
-      // 托管：放行并留痕，案头读台账复核（方案 A）；离线时也放行，类 1 已在 resolve 里转人工
+      if (resolution.pmDecides) {
+        // 类 1 不可逆：先停下请案头 PM 判断，拿不准或超时再问人（runBatch）
+        const hit = granted(classified)
+        if (hit) return finishItem(item, "allow", { note: "grant", grant: hit.id })
+        if (!classified.what.length) classified.what = [`${event.action} ${resources.join(", ")}`.trim()]
+        return enqueue(item, who, "pm")
+      }
+      // 类 2–4：放行并留痕，案头读台账、在 PM 核实这一轮时复核；离线时也放行，回来再复核
       return finishItem(item, "allow", { note: online ? "pm-online" : "pm-offline" })
     case "human": {
       const hit = granted(classified)

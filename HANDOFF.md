@@ -137,3 +137,12 @@
 2. 弹窗：`src/index.ts` 的 `POPUP_TEXT`（标题、按钮），正文里的固定措辞在 `src/classes.ts` `promptBody()`（目前只有「…另 N 项」）。
 
 验收截图在 `tmp/i18n/`（未入库）。
+
+## 11. pm 档交给案头 PM（2026-11-27，铭培定）
+
+一列设置就够：「案头 pm」= 案头交办（标题以 🦞 开头）里交给 PM，普通会话里没有 PM，问人。例如类 1 human、类 2–4 pm、类 5–6 silent：普通会话里 1–4 都问人，案头交办里只有类 1 问人。（中间试过的「案头交办时」第二列已撤回，`8cff145`。）
+
+- `resolve()`：pm 且 `handoff === false` → human，`fallback: "pm-not-handoff"`；交办里类 2–4 → pm（放行留痕，事后复核）；交办里类 1 → `pmDecides`；案头离线时类 1 → human（方案 A）。查不到会话时按交办处理。用户显式设 pm 也按这套走
+- 类 1 交给 PM（`judge()` → `enqueue(item, who, "pm")` → `runBatch`）：写 `pending/<batch>.json`，`reviewer: "pm"`，不弹窗；等案头写 `replies/<batch>.json`：`{"decision":"once"|"reject"|"always","by":"docket-pm"}` 即按它；`{"escalate":true}`、`PERMISSION_NOTIFY_PM_DECIDE_S`（默认 120）秒内没答、或案头掉线，就把 pending 改成 `reviewer: "person"` 并弹窗，弹窗期间案头仍可作答
+- 台账多 `handoff: true`；PM 的回答记 `by`、`answer`
+- 判定逻辑在插件里，要完全退出并重开 OpenCode 才生效；设置窗口改的是文件，即时生效

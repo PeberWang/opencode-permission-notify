@@ -355,8 +355,10 @@ export interface Resolution {
   tier: Tier | "deny"
   source: Source
   why: string
-  /** 兜底改档的原因；目前只有方案 A：类 1 落到 pm 而案头离线，转人工 */
-  fallback?: "class1-pm-offline"
+  /** 兜底改档的原因：类 1 落到 pm 而案头离线（方案 A）；落到 pm 却不是案头交办，没有 PM 可交 */
+  fallback?: "class1-pm-offline" | "pm-not-handoff"
+  /** pm 档的类 1：不先放行，请案头 PM 先判断；PM 拿不准或超时再问人 */
+  pmDecides?: boolean
 }
 
 /** 更省事的一档：human → pm → silent */
@@ -372,8 +374,12 @@ export function lighter(tier: Tier): Tier {
  * 4. 宿主没有匹配规则，才用默认档位。
  * 通配 allow（如 shell * allow）按第 3 条处理，不当成用户点名允许。
  *
- * 方案 A 兜底：类 1 经宿主放行降到 pm、而案头不在线时，改为 human（用户显式设置的档位不受影响）。
- * 回退到方案 C（离线照旧放行）：调用方传 pmOnline: true 或去掉这段。
+ * pm 档的意思（2026-11-27 铭培定）：案头交办（会话标题以 🦞 开头）里交给案头 PM 处理；普通会话里没有 PM，问人。
+ * - 不是案头交办：pm 一律转 human（fallback "pm-not-handoff"）；
+ * - 案头交办里的类 2–4：放行并留痕，PM 核实这一轮时复核；
+ * - 案头交办里的类 1：不可逆，不先放行，pmDecides：请 PM 先判断，拿不准或超时再问人；案头不在线时直接问人
+ *   （方案 A，fallback "class1-pm-offline"）。
+ * 查不到会话（handoff 未知）时按交办处理，不额外打扰人。
  */
 export function resolve(input: {
   cls: ClassID
@@ -384,12 +390,19 @@ export function resolve(input: {
   hostMatched: boolean
   /** 案头是否在线；缺省按在线，不触发兜底 */
   pmOnline?: boolean
+  /** 这是不是案头交办的会话；缺省（不知道）按交办处理 */
+  handoff?: boolean
 }): Resolution {
   const r = merge(input)
-  if (r.tier === "pm" && input.cls === "1" && r.source !== "user" && input.pmOnline === false) {
+  if (r.tier !== "pm") return r
+  if (input.handoff === false) {
+    return { tier: "human", source: r.source, why: `${r.why}；不是案头交办，没有 PM，转人工`, fallback: "pm-not-handoff" }
+  }
+  if (input.cls !== "1") return r
+  if (input.pmOnline === false) {
     return { tier: "human", source: r.source, why: `${r.why}；案头离线，类 1 转人工`, fallback: "class1-pm-offline" }
   }
-  return r
+  return { ...r, why: `${r.why}；类 1 不可逆，先请案头 PM 判断`, pmDecides: true }
 }
 
 function merge(input: Parameters<typeof resolve>[0]): Resolution {

@@ -146,3 +146,10 @@
 - 类 1 交给 PM（`judge()` → `enqueue(item, who, "pm")` → `runBatch`）：写 `pending/<batch>.json`，`reviewer: "pm"`，不弹窗；等案头写 `replies/<batch>.json`：`{"decision":"once"|"reject"|"always","by":"docket-pm"}` 即按它；`{"escalate":true}`、`PERMISSION_NOTIFY_PM_DECIDE_S`（默认 120）秒内没答、或案头掉线，就把 pending 改成 `reviewer: "person"` 并弹窗，弹窗期间案头仍可作答
 - 台账多 `handoff: true`；PM 的回答记 `by`、`answer`
 - 判定逻辑在插件里，要完全退出并重开 OpenCode 才生效；设置窗口改的是文件，即时生效
+
+## 12. 两层规则（2026-11-27 修订，取代第 11 节的「普通会话里 pm 转人工」）
+
+- 你直接用编程代理：只照它自己的规则（宿主 allow 放行、ask 弹窗、deny 拒绝），设置一概不参与。
+- 设置只管案头交办（Docket 打开、metadata 带 docket 的会话；🦞 标题也算）里 PM 代管时：没设=同编程代理；human 问你；silent 放行；pm 交给 PM（类 2–4 放行后复核，类 1 先请 PM 判断，拿不准、超时、离线再问你）。宿主 deny 两层都生效。
+- 原来的「用户设置优先于宿主」「宿主 allow 取更省事一档」「默认档位」三条不再用于判定；`merge()` 已删除。
+- 设置窗口改为三列：类 / 编程代理自己的规则（只读，读插件写的 `host-rules.json`：插件每次读到 build agent 的规则，就用每类的代表性请求对照 `hostMatch`，没匹配到按 OpenCode 默认放行）/ 案头 PM 代管时（同编程代理、问我、交给 PM、放行）。同一时间只开一个窗口（`settings-window.lock`，再开时把已开的叫到前面）。

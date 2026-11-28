@@ -20,6 +20,7 @@ import {
   classify,
   covers,
   hostMatch,
+  hostSummary,
   parseClasses,
   promptBody,
   resolve,
@@ -77,6 +78,8 @@ const LOG_FILE = process.env.PERMISSION_NOTIFY_LOG ?? join(INSTALL_DIR, "notify.
 const LEDGER = process.env.PERMISSION_NOTIFY_LEDGER ?? join(INSTALL_DIR, "ledger.jsonl")
 /** 插件自己的设置：{"permissionClasses": {"1": "human", ...}}，只存用户显式改过的类 */
 const SETTINGS = process.env.PERMISSION_NOTIFY_SETTINGS ?? join(INSTALL_DIR, "settings.json")
+/** 编程代理自己的规则按类归纳的快照，设置窗口读它，左列「编程代理自己的规则」 */
+const HOST_RULES_FILE = process.env.PERMISSION_NOTIFY_HOST_RULES ?? join(INSTALL_DIR, "host-rules.json")
 /** 「总是允许」存下的授权；/permissions 可查看与撤销 */
 const GRANTS = process.env.PERMISSION_NOTIFY_GRANTS ?? join(INSTALL_DIR, "grants.json")
 /** 等人回答的批次：pending/<batch>.json；案头作答写 replies/<batch>.json，等待中的批次读到即结束 */
@@ -202,10 +205,27 @@ async function rulesFor(ctx: any, agent: string | undefined): Promise<HostRule[]
       .filter((r) => typeof r?.action === "string" && typeof r?.resource === "string" && ["allow", "ask", "deny"].includes(r?.effect))
       .map((r) => ({ action: r.action, resource: r.resource, effect: r.effect as Effect }))
     hostRules.set(key, { at: Date.now(), rules })
+    writeHostRules(agentID, ctx.location?.directory, rules)
     return rules
   } catch (error) {
     log(`agent lookup failed ${agentID}: ${error}`)
     return undefined
+  }
+}
+
+/** 只在内容变了时重写，原子替换：设置窗口每两秒读一次 */
+let hostRulesWritten = ""
+function writeHostRules(agent: string, directory: string | undefined, rules: HostRule[]) {
+  if (agent !== "build") return // 窗口只给一份：默认 agent 的
+  const body = JSON.stringify({ agent, directory, classes: hostSummary(rules) })
+  if (body === hostRulesWritten) return
+  try {
+    mkdirSync(dirname(HOST_RULES_FILE), { recursive: true })
+    writeFileSync(`${HOST_RULES_FILE}.tmp`, JSON.stringify({ updated: new Date().toISOString(), ...JSON.parse(body) }, null, 2))
+    renameSync(`${HOST_RULES_FILE}.tmp`, HOST_RULES_FILE)
+    hostRulesWritten = body
+  } catch (error) {
+    log(`host rules write failed: ${error}`)
   }
 }
 
@@ -818,6 +838,7 @@ export default Plugin.define({
     }
     const dir = (ctx as any).location?.directory
     log(`started v${version()}+${BUILD} pid=${process.pid} dir=${dir} src=${import.meta.url}`)
+    void rulesFor(ctx, "build") // the settings window shows the coding agent's own rules from the start
 
     const hooks: { dispose(): Promise<void> }[] = []
 

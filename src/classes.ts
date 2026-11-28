@@ -355,8 +355,8 @@ export interface Resolution {
   tier: Tier | "deny"
   source: Source
   why: string
-  /** 兜底改档的原因：类 1 落到 pm 而案头离线（方案 A）；落到 pm 却不是案头交办，没有 PM 可交 */
-  fallback?: "class1-pm-offline" | "pm-not-handoff"
+  /** 兜底改档的原因：类 1 交给 PM 而案头离线 */
+  fallback?: "class1-pm-offline"
   /** pm 档的类 1：不先放行，请案头 PM 先判断；PM 拿不准或超时再问人 */
   pmDecides?: boolean
 }
@@ -367,56 +367,85 @@ export function lighter(tier: Tier): Tier {
 }
 
 /**
- * 规格二的五条：
- * 1. 宿主 deny 一律生效；
- * 2. 用户在设置里显式改过的档位，优先于宿主的 ask（也优先于 allow）；
- * 3. 用户没改过时听宿主：allow 取比默认更省事的一档，ask 交给人；
- * 4. 宿主没有匹配规则，才用默认档位。
- * 通配 allow（如 shell * allow）按第 3 条处理，不当成用户点名允许。
- *
- * pm 档的意思（2026-11-27 定）：案头交办（会话标题以 🦞 开头）里交给案头 PM 处理；普通会话里没有 PM，问人。
- * - 不是案头交办：pm 一律转 human（fallback "pm-not-handoff"）；
- * - 案头交办里的类 2–4：放行并留痕，PM 核实这一轮时复核；
- * - 案头交办里的类 1：不可逆，不先放行，pmDecides：请 PM 先判断，拿不准或超时再问人；案头不在线时直接问人
- *   （方案 A，fallback "class1-pm-offline"）。
- * 查不到会话（handoff 未知）时按交办处理，不额外打扰人。
+ * 两层规则（2026-11-27 定）：
+ * - 编程代理自己的规则（宿主：OpenCode 配置里的 permission，连同它的默认）决定你直接用它时的一切。
+ *   普通会话里本插件只照它办：allow 放行，ask 弹窗问人，deny 拒绝；这里的设置一概不参与。
+ * - 设置窗口里的每一类，只管案头交办（Docket 打开的会话）里 PM 代你和编程代理交互时：
+ *   没设（同编程代理）就照宿主；human 问你；silent 放行；pm 交给案头 PM——类 2–4 放行并留痕、
+ *   PM 核实这一轮时复核，类 1 不可逆，先停下请 PM 判断（pmDecides），拿不准、超时或案头离线再问你。
+ * - 宿主 deny 在哪里都生效，设置放不开。
+ * 查不到会话（handoff 未知）时按普通会话处理：只照宿主。
  */
 export function resolve(input: {
   cls: ClassID
   user: Partial<Record<ClassID, Tier>>
-  /** OpenCode 算出的结果（含已保存授权） */
+  /** OpenCode 算出的结果（含已保存授权与它自己的默认） */
   hostEffect: Effect
-  /** 宿主配置里是否有规则匹配；没有规则但 OpenCode 仍判了 ask/deny（会话规则、已保存授权等）也算有 */
-  hostMatched: boolean
-  /** 案头是否在线；缺省按在线，不触发兜底 */
+  /** 宿主配置里是否有规则匹配（只用于说明） */
+  hostMatched?: boolean
+  /** 案头是否在线；缺省按在线 */
   pmOnline?: boolean
-  /** 这是不是案头交办的会话；缺省（不知道）按交办处理 */
+  /** 这是不是案头交办的会话 */
   handoff?: boolean
 }): Resolution {
-  const r = merge(input)
-  if (r.tier !== "pm") return r
-  if (input.handoff === false) {
-    return { tier: "human", source: r.source, why: `${r.why}；不是案头交办，没有 PM，转人工`, fallback: "pm-not-handoff" }
+  const { cls, hostEffect } = input
+  const host = hostEffect === "ask" ? "询问" : "放行"
+  if (hostEffect === "deny") return { tier: "deny", source: "host", why: "编程代理自己的规则拒绝" }
+  if (input.handoff !== true) {
+    return { tier: hostEffect === "ask" ? "human" : "silent", source: "host", why: `你直接用编程代理：照它自己的规则（${host}）` }
   }
-  if (input.cls !== "1") return r
+  const chosen = input.user[cls]
+  if (!chosen) {
+    return { tier: hostEffect === "ask" ? "human" : "silent", source: "host", why: `案头交办，类 ${cls} 同编程代理（${host}）` }
+  }
+  if (chosen !== "pm") return { tier: chosen, source: "user", why: `案头交办：类 ${cls} 设为 ${chosen}` }
+  if (cls !== "1") return { tier: "pm", source: "user", why: `案头交办：类 ${cls} 交给 PM，放行后复核` }
   if (input.pmOnline === false) {
-    return { tier: "human", source: r.source, why: `${r.why}；案头离线，类 1 转人工`, fallback: "class1-pm-offline" }
+    return { tier: "human", source: "user", why: "案头交办：类 1 交给 PM，但案头离线，转人工", fallback: "class1-pm-offline" }
   }
-  return { ...r, why: `${r.why}；类 1 不可逆，先请案头 PM 判断`, pmDecides: true }
+  return { tier: "pm", source: "user", why: "案头交办：类 1 交给 PM，先请 PM 判断", pmDecides: true }
 }
 
-function merge(input: Parameters<typeof resolve>[0]): Resolution {
-  const { cls, user, hostEffect } = input
-  const fallback = DEFAULT_CLASSES[cls]
-  if (hostEffect === "deny") return { tier: "deny", source: "host", why: "宿主规则拒绝" }
-  const explicit = user[cls]
-  if (explicit) return { tier: explicit, source: "user", why: `用户设置类 ${cls} 为 ${explicit}` }
-  if (input.hostMatched || hostEffect !== "allow") {
-    if (hostEffect === "ask") return { tier: "human", source: "host", why: "宿主规则要求询问" }
-    const tier = lighter(fallback)
-    return { tier, source: "host", why: `宿主规则放行，默认 ${fallback} 取更省事一档 ${tier}` }
+/** 每一类的代表性请求：用来读出编程代理自己对这一类的规则，给设置窗口看 */
+export const PROBES: Record<ClassID, ReadonlyArray<readonly [string, readonly string[]]>> = {
+  "1": [["shell", ["rm -rf build"]], ["shell", ["git push origin main"]], ["external_directory", ["/tmp/*"]]],
+  "2": [["external_directory", ["/tmp/*"]], ["read", ["/tmp/notes.txt"]]],
+  "3": [["shell", ["npm test"]], ["shell", ["ls"]]],
+  "4": [["edit", ["src/app.ts"]], ["write", ["src/new.ts"]]],
+  "5": [["read", ["src/app.ts"]], ["grep", ["*"]], ["glob", ["*"]]],
+  "6": [["webfetch", ["https://example.com"]], ["list", ["*"]]],
+}
+
+export interface HostClassRule {
+  /** 编程代理对这一类的规则；mixed：同一类里不同请求规则不同 */
+  effect: Effect | "mixed"
+  /** 没有一条配置规则匹配，用的是它的默认（放行） */
+  defaulted: boolean
+  /** 匹配到的规则，如 "shell * allow" */
+  rules: string[]
+}
+
+/** 编程代理自己的规则，按类归纳（没有规则匹配的请求按 OpenCode 的默认放行） */
+export function hostSummary(rules: readonly HostRule[]): Record<ClassID, HostClassRule> {
+  const out = {} as Record<ClassID, HostClassRule>
+  for (const cls of CLASS_IDS) {
+    const effects = new Set<Effect>()
+    const matched: string[] = []
+    let defaulted = false
+    for (const [action, resources] of PROBES[cls]) {
+      const hit = hostMatch(rules, action, resources)
+      if (hit) {
+        effects.add(hit.effect)
+        const text = `${hit.rule.action} ${hit.rule.resource} ${hit.rule.effect}`
+        if (!matched.includes(text)) matched.push(text)
+      } else {
+        effects.add("allow")
+        defaulted = true
+      }
+    }
+    out[cls] = { effect: effects.size === 1 ? [...effects][0] : "mixed", defaulted, rules: matched }
   }
-  return { tier: fallback, source: "default", why: `类 ${cls} 默认 ${fallback}` }
+  return out
 }
 
 /** 读设置里的 permissionClasses：只保留合法的显式项 */

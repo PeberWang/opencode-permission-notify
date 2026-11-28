@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   classify,
+  hostSummary,
   covers,
   head,
   hostMatch,
@@ -98,84 +99,41 @@ test("宿主规则匹配：内置兜底不算，后匹配者优先，「 *」也
   assert.deepEqual(hostMatch([...base, { action: "zotero_*", resource: "*", effect: "allow" }], "zotero_zotero_add_item", ["*"])?.effect, "allow")
 })
 
-test("合成五条：deny 不放宽，用户显式优先，宿主 allow 取更省事一档、ask 交给人，无规则用默认", () => {
-  // 1. 宿主 deny：任何用户设置都放不开
-  assert.equal(resolve({ cls: "3", user: { "3": "silent" }, hostEffect: "deny", hostMatched: true }).tier, "deny")
-  // 2. 用户显式设置优先于宿主 ask
-  assert.deepEqual(resolve({ cls: "3", user: { "3": "silent" }, hostEffect: "ask", hostMatched: true }), { tier: "silent", source: "user", why: "用户设置类 3 为 silent" })
-  // 3. 宿主 allow 取更省事一档，ask 交给人
-  assert.equal(resolve({ cls: "3", user: {}, hostEffect: "allow", hostMatched: true }).tier, "silent")
-  assert.equal(resolve({ cls: "1", user: {}, hostEffect: "allow", hostMatched: true }).tier, "pm")
-  assert.equal(resolve({ cls: "5", user: {}, hostEffect: "allow", hostMatched: true }).tier, "silent")
-  assert.equal(resolve({ cls: "5", user: {}, hostEffect: "ask", hostMatched: true }).tier, "human")
-  assert.equal(resolve({ cls: "5", user: {}, hostEffect: "ask", hostMatched: true }).source, "host")
-  // 没有配置规则，但 OpenCode 仍判了 ask（会话规则、已保存授权等）：也听宿主
-  assert.equal(resolve({ cls: "4", user: {}, hostEffect: "ask", hostMatched: false }).tier, "human")
-  // 4. 宿主无匹配：默认档位
-  for (const [c, t] of [["1", "human"], ["2", "pm"], ["3", "pm"], ["4", "pm"], ["5", "silent"], ["6", "silent"]] as const) {
-    assert.deepEqual(resolve({ cls: c, user: {}, hostEffect: "allow", hostMatched: false }).tier, t)
-    assert.deepEqual(resolve({ cls: c, user: {}, hostEffect: "allow", hostMatched: false }).source, "default")
+test("你直接用编程代理：只照它自己的规则，这里的设置一概不参与", () => {
+  const user = { "1": "pm", "2": "silent", "3": "human", "4": "pm" } as const
+  for (const c of ["1", "2", "3", "4", "5", "6"] as const) {
+    for (const handoff of [false, undefined]) {
+      assert.equal(resolve({ cls: c, user, hostEffect: "allow", handoff }).tier, "silent", `${c} ${handoff}`)
+      assert.equal(resolve({ cls: c, user, hostEffect: "ask", handoff }).tier, "human", `${c} ${handoff}`)
+      assert.equal(resolve({ cls: c, user, hostEffect: "deny", handoff }).tier, "deny", `${c} ${handoff}`)
+    }
   }
+  // 编程代理放行类 1，你直接用时就放行：选了 PM 也不变
+  const direct = resolve({ cls: "1", user: { "1": "pm" }, hostEffect: "allow", handoff: false })
+  assert.deepEqual([direct.tier, direct.source, direct.pmDecides], ["silent", "host", undefined])
+  assert.match(direct.why, /照它自己的规则/)
 })
 
-test("方案 A：类 1 经通配 allow 降到 pm、案头离线时转人工；其余类与在线时不变；用户设置优先", () => {
-  const wildcard: HostRule[] = [...base, { action: "shell", resource: "*", effect: "allow" }]
-  const push = classify(ev("shell", ["git push origin main"]), ctx())
-  const match = hostMatch(wildcard, "shell", ["git push origin main"])
-  assert.equal(push.cls, "1")
-  assert.deepEqual(match?.rule, { action: "shell", resource: "*", effect: "allow" })
-
-  // 通配 allow 下的类 1，离线 → human，并标出兜底原因
-  const offline = resolve({ cls: push.cls, user: {}, hostEffect: "allow", hostMatched: !!match, pmOnline: false })
-  assert.equal(offline.tier, "human")
-  assert.equal(offline.source, "host")
-  assert.equal(offline.fallback, "class1-pm-offline")
-  assert.match(offline.why, /案头离线，类 1 转人工/)
-
-  // 在线 → 仍是 pm，没有兜底标记，但类 1 要 PM 先判断
-  const online = resolve({ cls: "1", user: {}, hostEffect: "allow", hostMatched: true, pmOnline: true })
-  assert.deepEqual([online.tier, online.fallback, online.pmDecides], ["pm", undefined, true])
-
-  // 类 2、3、4 落到 pm 时离线照旧（pm，交给调用方按 pm-offline 放行）
-  for (const c of ["2", "3", "4"] as const) {
-    const r = resolve({ cls: c, user: {}, hostEffect: "allow", hostMatched: false, pmOnline: false })
-    assert.deepEqual([r.tier, r.source, r.fallback], ["pm", "default", undefined])
-  }
-  const shell3 = resolve({ cls: "3", user: { "3": "pm" }, hostEffect: "allow", hostMatched: true, pmOnline: false })
-  assert.deepEqual([shell3.tier, shell3.fallback], ["pm", undefined])
-
-  // 用户显式把类 1 设为 silent：以用户为准，不兜底，来源 user
-  const silent = resolve({ cls: "1", user: { "1": "silent" }, hostEffect: "allow", hostMatched: true, pmOnline: false })
-  assert.deepEqual([silent.tier, silent.source, silent.fallback], ["silent", "user", undefined])
-  // 显式设为 pm 也是交给 PM：案头不在线就没有 PM，问人
-  const pm = resolve({ cls: "1", user: { "1": "pm" }, hostEffect: "allow", hostMatched: true, pmOnline: false })
-  assert.deepEqual([pm.tier, pm.source, pm.fallback], ["human", "user", "class1-pm-offline"])
-
-  // 兜底不放宽 deny
-  assert.equal(resolve({ cls: "1", user: {}, hostEffect: "deny", hostMatched: true, pmOnline: false }).tier, "deny")
+test("案头交办：没设的类同编程代理，设过的照设置；宿主 deny 放不开", () => {
+  assert.equal(resolve({ cls: "3", user: {}, hostEffect: "allow", handoff: true }).tier, "silent")
+  assert.equal(resolve({ cls: "3", user: {}, hostEffect: "ask", handoff: true }).tier, "human")
+  assert.equal(resolve({ cls: "3", user: {}, hostEffect: "ask", handoff: true }).source, "host")
+  assert.equal(resolve({ cls: "4", user: { "4": "silent" }, hostEffect: "ask", handoff: true }).tier, "silent")
+  assert.equal(resolve({ cls: "2", user: { "2": "human" }, hostEffect: "allow", handoff: true }).tier, "human")
+  assert.equal(resolve({ cls: "3", user: { "3": "silent" }, hostEffect: "deny", handoff: true }).tier, "deny")
 })
 
-test("pm 档：案头交办里交给 PM，普通会话里问人；类 1 要 PM 先判断，其余先放行后复核", () => {
+test("交给 PM：类 2–4 放行后复核，类 1 先请 PM 判断，案头离线时问人", () => {
   const user = { "1": "pm", "2": "pm", "3": "pm", "4": "pm" } as const
-  for (const c of ["1", "2", "3", "4"] as const) {
-    const ordinary = resolve({ cls: c, user, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: false })
-    assert.deepEqual([ordinary.tier, ordinary.fallback], ["human", "pm-not-handoff"], c)
-    assert.match(ordinary.why, /不是案头交办/)
-  }
-  const one = resolve({ cls: "1", user, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: true })
-  assert.deepEqual([one.tier, one.pmDecides], ["pm", true])
   for (const c of ["2", "3", "4"] as const) {
-    const r = resolve({ cls: c, user, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: true })
+    const r = resolve({ cls: c, user, hostEffect: "ask", pmOnline: true, handoff: true })
     assert.deepEqual([r.tier, r.pmDecides], ["pm", undefined], c)
   }
-  // 案头离线：类 2–4 照旧放行（回来再复核），类 1 问人
-  assert.equal(resolve({ cls: "3", user, hostEffect: "allow", hostMatched: true, pmOnline: false, handoff: true }).tier, "pm")
-  assert.equal(resolve({ cls: "1", user, hostEffect: "allow", hostMatched: true, pmOnline: false, handoff: true }).tier, "human")
-  // human 与 silent 不分会话
-  assert.equal(resolve({ cls: "1", user: { "1": "human" }, hostEffect: "allow", hostMatched: true, handoff: true }).tier, "human")
-  assert.equal(resolve({ cls: "4", user: { "4": "silent" }, hostEffect: "allow", hostMatched: true, handoff: false }).tier, "silent")
-  // 宿主 deny 放不开
-  assert.equal(resolve({ cls: "3", user, hostEffect: "deny", hostMatched: true, handoff: true }).tier, "deny")
+  const one = resolve({ cls: "1", user, hostEffect: "allow", pmOnline: true, handoff: true })
+  assert.deepEqual([one.tier, one.pmDecides], ["pm", true])
+  const offline = resolve({ cls: "1", user, hostEffect: "allow", pmOnline: false, handoff: true })
+  assert.deepEqual([offline.tier, offline.fallback], ["human", "class1-pm-offline"])
+  assert.equal(resolve({ cls: "3", user, hostEffect: "allow", pmOnline: false, handoff: true }).tier, "pm")
 })
 
 test("设置解析只收合法项；弹窗正文不超过四行", () => {
@@ -194,4 +152,20 @@ test("命令解析与授权覆盖", () => {
   assert.ok(covers({ kind: "write-external", pattern: "/tmp/*" }, { kind: "write-external", pattern: "/tmp/x/*" }))
   assert.ok(!covers({ kind: "write-external", pattern: "/tmp/x/*" }, { kind: "write-external", pattern: "/tmp/*" }))
   assert.ok(!covers({ kind: "shell", pattern: "git push origin main" }, { kind: "shell", pattern: "git push origin dev" }))
+})
+
+test("编程代理自己的规则按类归纳：给设置窗口看", () => {
+  const rules: HostRule[] = [
+    { action: "*", resource: "*", effect: "allow" },
+    { action: "external_directory", resource: "*", effect: "ask" },
+    { action: "shell", resource: "*", effect: "allow" },
+    { action: "shell", resource: "git push *", effect: "ask" },
+    { action: "edit", resource: "*", effect: "deny" },
+  ]
+  const s = hostSummary(rules)
+  assert.equal(s["1"].effect, "mixed") // rm 放行、push 询问、项目外询问
+  assert.equal(s["2"].effect, "mixed")
+  assert.deepEqual([s["3"].effect, s["3"].rules], ["allow", ["shell * allow"]])
+  assert.equal(s["4"].effect, "mixed") // edit 拒绝，write 没有规则：默认放行
+  assert.deepEqual([s["5"].effect, s["5"].defaulted], ["allow", true])
 })

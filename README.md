@@ -50,44 +50,49 @@ The three buttons map to the `once` / `always` / `reject` decisions.
 ## Permission classes
 
 Every request is classified once, in the `permission` `evaluate` hook, before
-OpenCode publishes it. There are six classes and three tiers:
+OpenCode publishes it, into six classes:
 
-| Class | What | Default tier |
-| --- | --- | --- |
-| 1 | Irreversible or out of bounds: delete, sudo, credentials, publish/push, writes outside the project, anything unclassifiable | human |
-| 2 | Read outside the project | pm |
-| 3 | Run a shell command inside the project | pm |
-| 4 | Write inside the project | pm |
-| 5 | Read inside the project | silent |
-| 6 | No side effects (queries, listing, reading OpenCode config) | silent |
+| Class | What |
+| --- | --- |
+| 1 | Irreversible or out of bounds: delete, sudo, credentials, publish/push, writes outside the project, anything unclassifiable |
+| 2 | Read outside the project |
+| 3 | Run a shell command inside the project |
+| 4 | Write inside the project |
+| 5 | Read inside the project |
+| 6 | No side effects (queries, listing, reading OpenCode config) |
 
-`human` shows the panel and waits; `silent` is allowed and logged. `pm` hands the
-request to OpenClaw Docket's project manager, and only in a Docket handoff (a
-session Docket opened, marked in its metadata, or one titled with 🦞 by the inbox convention); in any other session there is no PM and you
-are asked:
+There are two layers of rules, and they never mix.
 
-- classes 2 to 4 are allowed and logged, and the PM reviews them when it verifies the run;
-- class 1 is irreversible, so it is held: Docket's PM decides first (allow or reject),
-  and when it is unsure, does not answer within two minutes or Docket is offline,
-  the panel asks you.
+**When you use OpenCode yourself, only its own rules apply** (the `permission` in
+`opencode.jsonc`, and its defaults). What OpenCode allows goes through, what it
+asks about shows the panel and waits for you, what it denies is denied. The
+settings below change nothing here.
 
-How this combines with the `permissions` in `opencode.jsonc`:
+**The settings are for OpenClaw Docket's project manager**, in the sessions
+Docket opens for a handoff (marked in their metadata; a 🦞 title by the inbox
+convention counts too). Per class you choose:
 
-1. A host `deny` always wins; the plugin never loosens it.
-2. A tier you set explicitly overrides a host `ask` (and `allow`).
-3. Otherwise a host `allow` moves the class one tier lighter, and a host `ask` goes to a human.
-4. With no matching host rule, the default tier applies.
+- *Same as the agent* (the default): OpenCode's own rule, as above;
+- *Ask me*: the panel asks you;
+- *The PM*: classes 2 to 4 are allowed and logged, and the PM reviews them when it
+  verifies the run; class 1 is held until the PM decides (allow or reject), and the
+  panel asks you when it is unsure, does not answer within two minutes or Docket is offline;
+- *Allow*: allowed and logged.
 
-Settings (only the classes you changed are stored):
-`~/Library/Application Support/opencode/permission-notify/settings.json`,
-e.g. `{"permissionClasses": {"3": "silent"}}`. Edit it with the settings window
-(`/permission-classes` in OpenCode, or run `bin/permission-settings`); changes
-apply to the next request without restarting OpenCode.
+A host `deny` always wins, in both layers.
+
+The settings window (`/permission-classes` in OpenCode, `bin/permission-settings`,
+or Docket's menu) shows OpenCode's own rule for each class next to your choice for
+the PM; the plugin writes that column to `host-rules.json` from OpenCode's rules.
+Only one window opens at a time. Settings are stored in
+`~/Library/Application Support/opencode/permission-notify/settings.json`, only
+the classes you changed, e.g. `{"permissionClasses": {"1": "pm"}}`, and apply to
+the next request without restarting OpenCode.
 
 Decision ledger (JSONL, one line per decision):
 `~/Library/Application Support/opencode/permission-notify/ledger.jsonl`.
 Fields include `ts`, `session`, `action`, `resources`, `host_effect`, `host_rule`,
-`class`, `source` (`default` / `user` / `host`), `tier`, `reason`, `why`, `effect`.
+`class`, `source` (`user` / `host`), `tier`, `handoff` (true in a Docket handoff), `reason`, `why`, `effect`.
 See `HANDOFF.md` for the full list.
 
 ## Configuration
@@ -129,6 +134,6 @@ MIT
 安装：在 `~/.config/opencode/opencode.jsonc` 的 `plugins` 中加 `"opencode-permission-notify"`。
 仅支持 macOS + OpenCode V2。
 
-授权分级（六类三档，与宿主配置合成）见上文 Permission classes。设置文件
+授权分级见上文 Permission classes：你直接用 OpenCode 时只照它自己的规则；设置只管案头交办里 PM 代你和它交互时，每一类可选同编程代理、问我、交给 PM、放行。设置文件
 `~/Library/Application Support/opencode/permission-notify/settings.json`（配置项 `permissionClasses`），
 判定台账 `~/Library/Application Support/opencode/permission-notify/ledger.jsonl`，一次判定一行。

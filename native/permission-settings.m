@@ -1,45 +1,44 @@
-// permission-settings — 授权分级设置窗口（六类三档）
+// permission-settings — 授权分级设置窗口：案头 PM 代管时的规则
 //
 // 用法:
-//   permission-settings [--settings <settings.json>] [--ledger <ledger.jsonl>] [--print]
+//   permission-settings [--settings <settings.json>] [--host-rules <host-rules.json>] [--print]
 //
-// 六行，每行左边是类名与一句话说明，中间三档单选（human / pm / silent），右边标出当前来源：
-//   默认 —— 用户没改过，台账里最近一次判定也没有宿主规则参与；
-//   用户改过 —— settings.json 的 permissionClasses 里有这一类；
-//   跟随宿主 —— 用户没改过，而台账里这一类最近一次判定是宿主规则决定的。
-// 点选即写回 settings.json（原子替换），插件每次判定都会重读，不用重启 OpenCode。
+// 两层规则（2026-11-27 定）。你直接用编程代理时，只照它自己的规则；这个窗口不改那一层。
+// 六行，每行：
+//   左边  类名与一句话说明；
+//   中间  编程代理自己对这一类的规则（只读，读自插件写的 host-rules.json：放行 / 询问 / 拒绝 / 视请求而定）；
+//   右边  案头 PM 代管时：同编程代理 / 人工 / 案头 pm / 静默。只对案头交办（Docket 打开的会话）生效。
+// 点选即写回 settings.json 的 permissionClasses（原子替换；选「同编程代理」就删掉这一类），插件每次判定都会重读。
 // 界面中英双语：settings.json 的 uiLanguage（"zh" / "en"）优先，没有就跟随系统首选语言；右下角可切换。
-// 只写插件自己的设置文件，不碰 opencode.jsonc。
+// 同一时间只开一个窗口：再开时把已开的那个叫到前面，自己退出。
 // --print：不开窗口，把当前六行的状态打印成 JSON（用于验收与排查）。
 
 #import <Cocoa/Cocoa.h>
+#include <fcntl.h>
+#include <sys/file.h>
 
 static NSString *gSettingsPath;
-static NSString *gLedgerPath;
-/** 当前界面语言："zh" 或 "en"。只管显示；判定、台账、--print 的 label 一律不随它变 */
+static NSString *gHostRulesPath;
+/** 当前界面语言："zh" 或 "en"。只管显示；--print 的字段不随它变 */
 static NSString *gLang;
 
+/** 右列的四个选项；follow 表示不设，同编程代理 */
+static NSArray<NSString *> *kChoices;
 static NSArray<NSString *> *kTiers;
-static NSArray<NSDictionary *> *kClasses;
+static NSArray<NSString *> *kClasses;
 static NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *kStrings;
 
 static void initTables(void) {
+    kChoices = @[ @"follow", @"human", @"pm", @"silent" ];
     kTiers = @[ @"human", @"pm", @"silent" ];
-    kClasses = @[
-        @{@"id" : @"1", @"tier" : @"human"},
-        @{@"id" : @"2", @"tier" : @"pm"},
-        @{@"id" : @"3", @"tier" : @"pm"},
-        @{@"id" : @"4", @"tier" : @"pm"},
-        @{@"id" : @"5", @"tier" : @"silent"},
-        @{@"id" : @"6", @"tier" : @"silent"},
-    ];
+    kClasses = @[ @"1", @"2", @"3", @"4", @"5", @"6" ];
     // 界面文案：加一条文案就在这里两种语言各加一行，用 T(@"键") 取
     kStrings = @{
         @"zh" : @{
-            @"window.title" : @"OpenCode 授权分级",
+            @"window.title" : @"授权分级：案头 PM 代管时",
             @"header.class" : @"类",
-            @"header.tier" : @"档位",
-            @"header.source" : @"来源",
+            @"header.host" : @"编程代理自己的规则",
+            @"header.pm" : @"案头 PM 代管时",
             @"class.format" : @"类 %@ · %@",
             @"class1.name" : @"不可逆或越界",
             @"class1.desc" : @"删除、sudo、凭证与密钥、对外发布、项目外写入、判不清归属",
@@ -53,28 +52,29 @@ static void initTables(void) {
             @"class5.desc" : @"读取、搜索项目里的文件",
             @"class6.name" : @"无副作用",
             @"class6.desc" : @"查询、列目录、读配置、联网检索",
-            @"tier.human" : @"人工 human",
-            @"tier.pm" : @"案头 pm",
-            @"tier.silent" : @"静默 silent",
-            @"radio.a11y" : @"类 %@ %@",
-            @"source.default" : @"默认",
-            @"source.user" : @"用户改过",
-            @"source.host" : @"跟随宿主 · 最近 %@ → %@",
-            @"source.host.detail" : @"跟随宿主（最近一次：%@ → %@）",
-            @"source.host.effect" : @"宿主 %@",
-            @"button.reset" : @"恢复默认",
+            @"choice.follow" : @"同编程代理",
+            @"choice.human" : @"问我",
+            @"choice.pm" : @"交给 PM",
+            @"choice.silent" : @"放行",
+            @"radio.a11y" : @"类 %@ 案头 PM 代管时：%@",
+            @"host.allow" : @"放行",
+            @"host.ask" : @"询问",
+            @"host.deny" : @"拒绝",
+            @"host.mixed" : @"视请求而定",
+            @"host.default" : @"（默认）",
+            @"host.unknown" : @"尚未读到",
+            @"host.unknown.tip" : @"OpenCode 加载 permission-notify 后会写出这一列",
             @"language.system" : @"跟随系统",
             @"language.a11y" : @"界面语言",
-            @"status.idle" : @"「案头 pm」：案头交办里交给 PM（类 1 先请 PM 判断，拿不准再问你），普通会话里问你。改动即时生效，宿主 deny 始终生效。设置文件：%@",
-            @"status.saved" : @"已保存：类 %@ → %@（%@）",
-            @"status.reset" : @"已恢复默认：类 %@ → %@",
+            @"status.idle" : @"你直接用编程代理时，只照中间这一列，这里的选择不影响它。右侧只改案头 PM 代你和编程代理交互时的规则：「交给 PM」时，类 2–4 先放行、PM 核实时复核，类 1 先请 PM 判断，拿不准再问你。编程代理的拒绝规则始终生效。设置文件：%@",
+            @"status.saved" : @"已保存：案头 PM 代管时，类 %@ → %@",
             @"status.failed" : @"保存失败：%@",
         },
         @"en" : @{
-            @"window.title" : @"OpenCode Permission Classes",
+            @"window.title" : @"Permission classes: when Docket's PM manages a handoff",
             @"header.class" : @"Class",
-            @"header.tier" : @"Tier",
-            @"header.source" : @"Source",
+            @"header.host" : @"The coding agent's own rule",
+            @"header.pm" : @"When Docket's PM manages it",
             @"class.format" : @"Class %@ · %@",
             @"class1.name" : @"Irreversible or out of bounds",
             @"class1.desc" : @"Deletes, sudo, credentials and keys, publishing, writes outside the project, unclear ownership",
@@ -88,21 +88,22 @@ static void initTables(void) {
             @"class5.desc" : @"Read and search files in the project",
             @"class6.name" : @"No side effects",
             @"class6.desc" : @"Queries, directory listings, reading config, web search",
-            @"tier.human" : @"Human",
-            @"tier.pm" : @"Docket (pm)",
-            @"tier.silent" : @"Silent",
-            @"radio.a11y" : @"Class %@ %@",
-            @"source.default" : @"Default",
-            @"source.user" : @"Changed by you",
-            @"source.host" : @"Follows host · last %@ → %@",
-            @"source.host.detail" : @"Follows host (last decision: %@ → %@)",
-            @"source.host.effect" : @"host %@",
-            @"button.reset" : @"Reset to default",
+            @"choice.follow" : @"Same as the agent",
+            @"choice.human" : @"Ask me",
+            @"choice.pm" : @"The PM",
+            @"choice.silent" : @"Allow",
+            @"radio.a11y" : @"Class %@ when Docket's PM manages it: %@",
+            @"host.allow" : @"Allow",
+            @"host.ask" : @"Ask",
+            @"host.deny" : @"Deny",
+            @"host.mixed" : @"Depends on the request",
+            @"host.default" : @" (default)",
+            @"host.unknown" : @"Not read yet",
+            @"host.unknown.tip" : @"Written once OpenCode loads permission-notify",
             @"language.system" : @"System",
             @"language.a11y" : @"Interface language",
-            @"status.idle" : @"Docket (pm): in a Docket handoff its PM handles it (class 1: the PM decides first and asks you when unsure); in any other session you are asked. Changes apply immediately; host deny always applies. Settings file: %@",
-            @"status.saved" : @"Saved: class %@ → %@ (%@)",
-            @"status.reset" : @"Reset to default: class %@ → %@",
+            @"status.idle" : @"When you use the coding agent yourself, only its own rule (middle) applies; nothing here changes it. The right column sets the rules for Docket's PM working with the coding agent for you. With The PM, classes 2 to 4 are allowed and reviewed when the PM checks the run, and class 1 waits for the PM, which asks you when unsure. The agent's deny rules always apply. Settings file: %@",
+            @"status.saved" : @"Saved: when Docket's PM manages it, class %@ → %@",
             @"status.failed" : @"Save failed: %@",
         },
     };
@@ -124,13 +125,18 @@ static NSString *argValue(NSArray<NSString *> *args, NSString *flag) {
 
 // ---------- 文件 ----------
 
-static NSMutableDictionary *readSettings(void) {
-    NSData *data = [NSData dataWithContentsOfFile:gSettingsPath];
+static NSMutableDictionary *readJSON(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data) return [NSMutableDictionary dictionary];
     id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
     return [obj isKindOfClass:[NSMutableDictionary class]] ? obj : [NSMutableDictionary dictionary];
 }
 
+static NSMutableDictionary *readSettings(void) {
+    return readJSON(gSettingsPath);
+}
+
+/** 案头 PM 代管时的选择：permissionClasses 里显式设过的类 */
 static NSDictionary *userClasses(void) {
     id raw = readSettings()[@"permissionClasses"];
     if (![raw isKindOfClass:[NSDictionary class]]) return @{};
@@ -140,6 +146,12 @@ static NSDictionary *userClasses(void) {
         if ([value isKindOfClass:[NSString class]] && [kTiers containsObject:value]) out[key] = value;
     }
     return out;
+}
+
+/** 编程代理自己的规则，按类：{"1": {"effect": "allow|ask|deny|mixed", "defaulted": bool, "rules": [...]}, ...} */
+static NSDictionary *hostClasses(void) {
+    id classes = readJSON(gHostRulesPath)[@"classes"];
+    return [classes isKindOfClass:[NSDictionary class]] ? classes : @{};
 }
 
 /** 改设置文件里的某些键，保留其他键；写临时文件再改名，插件不会读到半截 */
@@ -159,7 +171,7 @@ static BOOL writeSettings(void (^mutate)(NSMutableDictionary *settings)) {
     return rename(tmp.fileSystemRepresentation, gSettingsPath.fileSystemRepresentation) == 0;
 }
 
-/** 只改 permissionClasses */
+/** 只改 permissionClasses 的一类；tier 为 nil 表示同编程代理，删掉这一类 */
 static BOOL writeClass(NSString *cls, NSString *tier) {
     return writeSettings(^(NSMutableDictionary *settings) {
         NSMutableDictionary *classes = [settings[@"permissionClasses"] isKindOfClass:[NSDictionary class]]
@@ -193,71 +205,34 @@ static BOOL writeLanguage(NSString *lang) {
 
 // ---------- 状态 ----------
 
-/** 台账末尾每一类最近一次判定（只读最后 1MB） */
-static NSDictionary *lastDecisions(void) {
-    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:gLedgerPath];
-    if (!fh) return @{};
-    unsigned long long size = [fh seekToEndOfFile];
-    unsigned long long start = size > 1048576 ? size - 1048576 : 0;
-    [fh seekToFileOffset:start];
-    NSData *data = [fh readDataToEndOfFile];
-    [fh closeFile];
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
-    NSMutableDictionary *out = [NSMutableDictionary dictionary];
-    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-        if (line.length < 2) continue;
-        id row = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-        if (![row isKindOfClass:[NSDictionary class]]) continue;
-        id cls = row[@"class"];
-        if ([cls isKindOfClass:[NSString class]]) out[cls] = row;
-    }
-    return out;
+/** 中间列的文字与悬停说明 */
+static NSArray<NSString *> *hostText(NSString *lang, NSDictionary *host) {
+    NSString *effect = [host[@"effect"] isKindOfClass:[NSString class]] ? host[@"effect"] : nil;
+    if (!effect) return @[ TL(lang, @"host.unknown"), TL(lang, @"host.unknown.tip") ];
+    NSString *text = TL(lang, [@"host." stringByAppendingString:effect]);
+    if ([host[@"defaulted"] boolValue] && ![effect isEqual:@"mixed"]) text = [text stringByAppendingString:TL(lang, @"host.default")];
+    NSArray *rules = [host[@"rules"] isKindOfClass:[NSArray class]] ? host[@"rules"] : @[];
+    return @[ text, rules.count ? [rules componentsJoinedByString:@"\n"] : text ];
 }
 
-/** 来源标签与悬停说明；host 时 row 是台账里这一类最近一次判定 */
-static NSArray<NSString *> *sourceText(NSString *lang, NSString *source, NSDictionary *row) {
-    if ([source isEqual:@"user"]) return @[ TL(lang, @"source.user") ];
-    if (![source isEqual:@"host"]) return @[ TL(lang, @"source.default") ];
-    NSString *effective = [row[@"tier"] isKindOfClass:[NSString class]] ? row[@"tier"] : @"?";
-    NSDictionary *rule = [row[@"host_rule"] isKindOfClass:[NSDictionary class]] ? row[@"host_rule"] : nil;
-    NSString *ruleText = rule ? [NSString stringWithFormat:@"%@ %@ %@", rule[@"action"], rule[@"resource"], rule[@"effect"]]
-                              : [NSString stringWithFormat:TL(lang, @"source.host.effect"), row[@"host_effect"] ?: @"?"];
-    return @[
-        [NSString stringWithFormat:TL(lang, @"source.host"), row[@"host_effect"] ?: @"?", effective],
-        [NSString stringWithFormat:TL(lang, @"source.host.detail"), ruleText, effective]
-    ];
-}
-
-/**
- * 一行的状态：选中的档位、来源、说明。
- * label / detail 固定中文，--print 的输出不随界面语言变；ui_label / ui_detail 是当前界面语言的版本。
- */
-static NSDictionary *rowState(NSDictionary *cls, NSDictionary *user, NSDictionary *last) {
-    NSString *cid = cls[@"id"];
-    NSString *explicitTier = user[cid];
-    NSDictionary *row = last[cid];
-    NSString *source = explicitTier ? @"user" : [row[@"source"] isEqual:@"host"] ? @"host" : @"default";
-    NSArray *fixed = sourceText(@"zh", source, row);
-    NSArray *shown = sourceText(gLang, source, row);
-    NSMutableDictionary *out = [@{
-        @"class" : cid,
-        @"tier" : explicitTier ?: cls[@"tier"],
-        @"source" : source,
-        @"label" : fixed[0],
-        @"ui_label" : shown[0]
-    } mutableCopy];
-    if (fixed.count > 1) {
-        out[@"detail"] = fixed[1];
-        out[@"ui_detail"] = shown[1];
-    }
-    return out;
+/** 一行的状态。host / host_label 固定中文给 --print；ui_ 开头的是当前界面语言的版本 */
+static NSDictionary *rowState(NSString *cls, NSDictionary *user, NSDictionary *hosts) {
+    NSDictionary *host = [hosts[cls] isKindOfClass:[NSDictionary class]] ? hosts[cls] : @{};
+    NSArray *fixed = hostText(@"zh", host), *shown = hostText(gLang, host);
+    return @{
+        @"class" : cls,
+        @"pm" : user[cls] ?: @"follow",
+        @"host" : host[@"effect"] ?: @"unknown",
+        @"host_label" : fixed[0],
+        @"ui_host_label" : shown[0],
+        @"ui_host_detail" : shown[1],
+    };
 }
 
 static NSArray<NSDictionary *> *allStates(void) {
-    NSDictionary *user = userClasses();
-    NSDictionary *last = lastDecisions();
+    NSDictionary *user = userClasses(), *hosts = hostClasses();
     NSMutableArray *out = [NSMutableArray array];
-    for (NSDictionary *cls in kClasses) [out addObject:rowState(cls, user, last)];
+    for (NSString *cls in kClasses) [out addObject:rowState(cls, user, hosts)];
     return out;
 }
 
@@ -265,9 +240,8 @@ static NSArray<NSDictionary *> *allStates(void) {
 
 @interface Row : NSObject
 @property(nonatomic, copy) NSString *cls;
+@property(nonatomic, strong) NSTextField *host;
 @property(nonatomic, strong) NSArray<NSButton *> *radios;
-@property(nonatomic, strong) NSTextField *source;
-@property(nonatomic, strong) NSButton *reset;
 @end
 
 @implementation Row
@@ -324,55 +298,48 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     for (NSView *view in [content.subviews copy]) [view removeFromSuperview];
     self.window.title = T(@"window.title");
 
-    NSFont *nameFont = [NSFont boldSystemFontOfSize:13], *small = [NSFont systemFontOfSize:11];
+    NSFont *nameFont = [NSFont boldSystemFontOfSize:13], *small = [NSFont systemFontOfSize:11], *head = [NSFont boldSystemFontOfSize:12];
     const CGFloat margin = 20, gap = 24;
 
     // 第一列：类名不换行；说明按列宽折行，最多两行
     CGFloat nameWidth = 0, descWidth = 0;
-    for (NSDictionary *cls in kClasses) {
-        NSString *cid = cls[@"id"];
+    for (NSString *cid in kClasses) {
         NSString *name = [NSString stringWithFormat:T(@"class.format"), cid, T([NSString stringWithFormat:@"class%@.name", cid])];
         nameWidth = MAX(nameWidth, textWidth(name, nameFont));
         descWidth = MAX(descWidth, textWidth(T([NSString stringWithFormat:@"class%@.desc", cid]), small));
     }
-    CGFloat col1 = MAX(nameWidth, MIN(descWidth, 380)) + 4;
+    CGFloat col1 = MAX(nameWidth, MIN(descWidth, 360)) + 4;
     CGFloat descHeight = 0;
-    for (NSDictionary *cls in kClasses) {
-        descHeight = MAX(descHeight, textHeight(T([NSString stringWithFormat:@"class%@.desc", cls[@"id"]]), small, col1));
+    for (NSString *cid in kClasses) {
+        descHeight = MAX(descHeight, textHeight(T([NSString stringWithFormat:@"class%@.desc", cid]), small, col1));
     }
     CGFloat rowHeight = MAX(58, 10 + 18 + 4 + descHeight + 10);
 
-    // 第二列：三个单选按各自宽度依次排开，间距一致
-    const CGFloat radioGap = 18;
-    NSMutableArray<NSNumber *> *radioX = [NSMutableArray array], *radioW = [NSMutableArray array];
-    CGFloat col2 = 0;
-    for (NSString *tier in kTiers) {
-        NSButton *probe = [NSButton radioButtonWithTitle:T([@"tier." stringByAppendingString:tier]) target:nil action:nil];
-        [probe sizeToFit];
-        if (col2 > 0) col2 += radioGap;
-        [radioX addObject:@(col2)];
-        [radioW addObject:@(probe.frame.size.width + 4)];
-        col2 += probe.frame.size.width + 4;
+    // 第二列：编程代理自己的规则，按最长的一种量
+    CGFloat col2 = textWidth(T(@"header.host"), head);
+    for (NSString *key in @[ @"host.allow", @"host.ask", @"host.deny", @"host.mixed", @"host.unknown" ]) {
+        col2 = MAX(col2, textWidth([T(key) stringByAppendingString:T(@"host.default")], [NSFont systemFontOfSize:12]));
     }
+    col2 += 8;
 
-    // 第三列：来源标签按可能出现的最长一种量（宿主 allow/ask/deny × 四种档位），恢复默认按钮放在下面
-    NSButton *probeReset = [NSButton buttonWithTitle:T(@"button.reset") target:nil action:nil];
-    probeReset.controlSize = NSControlSizeSmall;
-    probeReset.font = small;
-    [probeReset sizeToFit];
-    CGFloat resetWidth = probeReset.frame.size.width + 12;
-    CGFloat sourceWidth = MAX(textWidth(T(@"source.user"), small), textWidth(T(@"source.default"), small));
-    for (NSString *effect in @[ @"allow", @"ask", @"deny" ]) {
-        for (NSString *tier in @[ @"human", @"pm", @"silent", @"deny" ]) {
-            sourceWidth = MAX(sourceWidth, textWidth([NSString stringWithFormat:T(@"source.host"), effect, tier], small));
-        }
+    // 第三列：四个单选按各自宽度依次排开，间距一致
+    const CGFloat radioGap = 16;
+    NSMutableArray<NSNumber *> *radioX = [NSMutableArray array], *radioW = [NSMutableArray array];
+    CGFloat col3 = 0;
+    for (NSString *choice in kChoices) {
+        NSButton *probe = [NSButton radioButtonWithTitle:T([@"choice." stringByAppendingString:choice]) target:nil action:nil];
+        [probe sizeToFit];
+        if (col3 > 0) col3 += radioGap;
+        [radioX addObject:@(col3)];
+        [radioW addObject:@(probe.frame.size.width + 4)];
+        col3 += probe.frame.size.width + 4;
     }
-    CGFloat col3 = MAX(sourceWidth + 8, resetWidth);
+    col3 = MAX(col3, textWidth(T(@"header.pm"), head));
 
     CGFloat x1 = margin, x2 = x1 + col1 + gap, x3 = x2 + col2 + gap;
     CGFloat width = x3 + col3 + margin;
 
-    // 底栏：左边状态说明（最多三行），右边语言切换
+    // 底栏：左边状态说明（最多四行），右边语言切换
     NSSegmentedControl *language = [NSSegmentedControl segmentedControlWithLabels:@[ T(@"language.system"), @"中文", @"English" ]
                                                                      trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                            target:self
@@ -385,7 +352,7 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     NSString *saved = savedLanguage();
     language.selectedSegment = saved == nil ? 0 : [saved isEqual:@"zh"] ? 1 : 2;
     CGFloat statusWidth = width - margin * 2 - language.frame.size.width - gap;
-    CGFloat statusHeight = MIN(textHeight([NSString stringWithFormat:T(@"status.idle"), gSettingsPath], small, statusWidth), 3 * 15);
+    CGFloat statusHeight = MIN(textHeight([NSString stringWithFormat:T(@"status.idle"), gSettingsPath], small, statusWidth), 4 * 15);
     CGFloat bottom = MAX(64, statusHeight + 32);
 
     CGFloat top = 64, height = top + rowHeight * kClasses.count + bottom;
@@ -394,7 +361,7 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     next.origin = NSMakePoint(frame.origin.x, NSMaxY(frame) - next.size.height);   // 左上角不动
     [self.window setFrame:next display:YES];
 
-    NSArray *headers = @[ @[ T(@"header.class"), @(x1), @(col1) ], @[ T(@"header.tier"), @(x2), @(col2) ], @[ T(@"header.source"), @(x3), @(col3) ] ];
+    NSArray *headers = @[ @[ T(@"header.class"), @(x1), @(col1) ], @[ T(@"header.host"), @(x2), @(col2) ], @[ T(@"header.pm"), @(x3), @(col3) ] ];
     for (NSArray *h in headers) {
         NSTextField *field = label(@"", 12, YES, NSColor.secondaryLabelColor);
         setText(field, h[0]);
@@ -404,8 +371,7 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
 
     self.rows = [NSMutableArray array];
     for (NSUInteger i = 0; i < kClasses.count; i++) {
-        NSDictionary *cls = kClasses[i];
-        NSString *cid = cls[@"id"];
+        NSString *cid = kClasses[i];
         CGFloat y = height - top - rowHeight * (i + 1);
         CGFloat mid = y + rowHeight / 2;
 
@@ -428,46 +394,36 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
         [content addSubview:name];
         [content addSubview:desc];
 
-        // 每行的三个单选放进同一个容器，系统按容器自动互斥
-        NSView *group = [[NSView alloc] initWithFrame:NSMakeRect(x2, mid - 12, col2, 24)];
+        NSTextField *host = label(@"", 12, NO, NSColor.labelColor);
+        host.frame = NSMakeRect(x2, mid - 9, col2, 18);
+        [content addSubview:host];
+
+        // 每行的四个单选放进同一个容器，系统按容器自动互斥
+        NSView *group = [[NSView alloc] initWithFrame:NSMakeRect(x3, mid - 12, col3, 24)];
         NSMutableArray *radios = [NSMutableArray array];
-        for (NSUInteger t = 0; t < kTiers.count; t++) {
-            NSString *tierLabel = T([@"tier." stringByAppendingString:kTiers[t]]);
-            NSButton *radio = [NSButton radioButtonWithTitle:tierLabel target:self action:@selector(picked:)];
+        for (NSUInteger t = 0; t < kChoices.count; t++) {
+            NSString *choiceLabel = T([@"choice." stringByAppendingString:kChoices[t]]);
+            NSButton *radio = [NSButton radioButtonWithTitle:choiceLabel target:self action:@selector(picked:)];
             radio.frame = NSMakeRect(radioX[t].doubleValue, 0, radioW[t].doubleValue, 24);
             radio.tag = (NSInteger)(i * 10 + t);
-            radio.identifier = [NSString stringWithFormat:@"class%@-%@", cid, kTiers[t]];
-            [radio setAccessibilityLabel:[NSString stringWithFormat:T(@"radio.a11y"), cid, tierLabel]];
+            radio.identifier = [NSString stringWithFormat:@"class%@-%@", cid, kChoices[t]];
+            [radio setAccessibilityLabel:[NSString stringWithFormat:T(@"radio.a11y"), cid, choiceLabel]];
             [group addSubview:radio];
             [radios addObject:radio];
         }
         [content addSubview:group];
 
-        NSTextField *source = label(@"", 11, NO, NSColor.secondaryLabelColor);
-        source.frame = NSMakeRect(x3, mid + 3, col3, 16);
-        [content addSubview:source];
-
-        NSButton *reset = [NSButton buttonWithTitle:T(@"button.reset") target:self action:@selector(resetRow:)];
-        reset.controlSize = NSControlSizeSmall;
-        reset.font = small;
-        reset.bezelStyle = NSBezelStyleRounded;
-        reset.frame = NSMakeRect(x3 - 4, mid - 22, resetWidth, 22);
-        reset.tag = (NSInteger)i;
-        reset.identifier = [NSString stringWithFormat:@"class%@-reset", cid];
-        [content addSubview:reset];
-
         Row *row = [Row new];
         row.cls = cid;
+        row.host = host;
         row.radios = radios;
-        row.source = source;
-        row.reset = reset;
         [self.rows addObject:row];
     }
 
     self.status = [NSTextField wrappingLabelWithString:@""];
     self.status.font = small;
     self.status.textColor = NSColor.tertiaryLabelColor;
-    self.status.maximumNumberOfLines = 3;
+    self.status.maximumNumberOfLines = 4;
     self.status.frame = NSMakeRect(margin, (bottom - statusHeight) / 2, statusWidth, statusHeight);
     [content addSubview:self.status];
 
@@ -483,31 +439,23 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
     for (NSUInteger i = 0; i < self.rows.count; i++) {
         Row *row = self.rows[i];
         NSDictionary *state = states[i];
-        NSUInteger selected = [kTiers indexOfObject:state[@"tier"]];
+        NSUInteger selected = [kChoices indexOfObject:state[@"pm"]];
         for (NSUInteger t = 0; t < row.radios.count; t++) row.radios[t].state = t == selected ? NSControlStateValueOn : NSControlStateValueOff;
-        row.source.textColor = [state[@"source"] isEqual:@"user"] ? NSColor.systemBlueColor
-                               : [state[@"source"] isEqual:@"host"] ? NSColor.systemOrangeColor
-                                                                    : NSColor.secondaryLabelColor;
-        setText(row.source, state[@"ui_label"]);
-        row.source.toolTip = state[@"ui_detail"] ?: state[@"ui_label"];
-        row.reset.enabled = [state[@"source"] isEqual:@"user"];
+        row.host.textColor = [state[@"host"] isEqual:@"deny"] ? NSColor.systemRedColor
+                             : [state[@"host"] isEqual:@"ask"] ? NSColor.systemOrangeColor
+                             : [state[@"host"] isEqual:@"unknown"] ? NSColor.tertiaryLabelColor
+                                                                    : NSColor.labelColor;
+        setText(row.host, state[@"ui_host_label"]);
+        row.host.toolTip = state[@"ui_host_detail"];
     }
     setText(self.status, self.notice ?: [NSString stringWithFormat:T(@"status.idle"), gSettingsPath]);
 }
 
 - (void)picked:(NSButton *)sender {
     NSUInteger i = (NSUInteger)sender.tag / 10, t = (NSUInteger)sender.tag % 10;
-    NSString *cls = kClasses[i][@"id"];
-    BOOL ok = writeClass(cls, kTiers[t]);
-    self.notice = ok ? [NSString stringWithFormat:T(@"status.saved"), cls, kTiers[t], gSettingsPath]
-                     : [NSString stringWithFormat:T(@"status.failed"), gSettingsPath];
-    [self refresh];
-}
-
-- (void)resetRow:(NSButton *)sender {
-    NSString *cls = kClasses[(NSUInteger)sender.tag][@"id"];
-    BOOL ok = writeClass(cls, nil);
-    self.notice = ok ? [NSString stringWithFormat:T(@"status.reset"), cls, kClasses[(NSUInteger)sender.tag][@"tier"]]
+    NSString *cls = kClasses[i], *choice = kChoices[t];
+    BOOL ok = writeClass(cls, [choice isEqual:@"follow"] ? nil : choice);
+    self.notice = ok ? [NSString stringWithFormat:T(@"status.saved"), cls, T([@"choice." stringByAppendingString:choice])]
                      : [NSString stringWithFormat:T(@"status.failed"), gSettingsPath];
     [self refresh];
 }
@@ -526,13 +474,33 @@ static CGFloat textHeight(NSString *text, NSFont *font, CGFloat width) {
 
 @end
 
+/** 同一时间只开一个窗口：锁住设置旁边的 settings-window.lock；锁已被占就把那个窗口叫到前面。返回是否该退出 */
+static BOOL anotherWindowIsOpen(void) {
+    NSString *path = [[gSettingsPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"settings-window.lock"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    int fd = open(path.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return NO;  // 锁不了就照常开，不因为这一步挡住用户
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        ftruncate(fd, 0);
+        dprintf(fd, "%d\n", getpid());
+        return NO;  // fd 一直开着，进程退出时锁自动释放
+    }
+    char buffer[32] = {0};
+    pread(fd, buffer, sizeof(buffer) - 1, 0);
+    close(fd);
+    pid_t other = (pid_t)atoi(buffer);
+    NSRunningApplication *app = other > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:other] : nil;
+    [app activateWithOptions:NSApplicationActivateAllWindows];
+    return YES;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         initTables();
         NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
         NSString *base = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/opencode/permission-notify"];
         gSettingsPath = argValue(args, @"--settings") ?: [base stringByAppendingPathComponent:@"settings.json"];
-        gLedgerPath = argValue(args, @"--ledger") ?: [base stringByAppendingPathComponent:@"ledger.jsonl"];
+        gHostRulesPath = argValue(args, @"--host-rules") ?: [[gSettingsPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"host-rules.json"];
         gLang = savedLanguage() ?: systemLanguage();
 
         if ([args containsObject:@"--print"]) {
@@ -540,6 +508,7 @@ int main(int argc, const char *argv[]) {
             printf("%s\n", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
             return 0;
         }
+        if (anotherWindowIsOpen()) return 0;
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];

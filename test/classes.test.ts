@@ -154,34 +154,6 @@ test("方案 A：类 1 经通配 allow 降到 pm、案头离线时转人工；�
   assert.equal(resolve({ cls: "1", user: {}, hostEffect: "deny", hostMatched: true, pmOnline: false }).tier, "deny")
 })
 
-test("案头交办一列：只对交办生效，排在宿主 deny 之后、其余之前；没设的类照普通会话判", () => {
-  const handoffUser = { "2": "pm", "3": "pm", "4": "pm" } as const
-  const user = { "2": "human", "3": "human", "4": "human" } as const
-  // 普通会话：照普通一列
-  assert.equal(resolve({ cls: "3", user, hostEffect: "allow", hostMatched: true, handoff: false, handoffUser }).tier, "human")
-  // 案头交办：案头一列优先，来源记 handoff
-  const h = resolve({ cls: "3", user, hostEffect: "allow", hostMatched: true, handoff: true, handoffUser })
-  assert.deepEqual([h.tier, h.source], ["pm", "handoff"])
-  // 没设过的类（1）照普通会话判：默认 human
-  assert.equal(resolve({ cls: "1", user, hostEffect: "allow", hostMatched: false, handoff: true, handoffUser }).tier, "human")
-  // 宿主 deny 放不开
-  assert.equal(resolve({ cls: "3", user, hostEffect: "deny", hostMatched: true, handoff: true, handoffUser }).tier, "deny")
-  // 不知道是不是交办（查不到会话）：不用案头一列
-  assert.equal(resolve({ cls: "3", user, hostEffect: "allow", hostMatched: true, handoffUser }).tier, "human")
-})
-
-test("类 1 落到 pm：不是案头交办就没有 PM 复核，转人工；交办里案头在线才托管", () => {
-  const notHandoff = resolve({ cls: "1", user: {}, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: false })
-  assert.deepEqual([notHandoff.tier, notHandoff.fallback], ["human", "class1-no-reviewer"])
-  assert.match(notHandoff.why, /没有 PM 复核/)
-  const inHandoff = resolve({ cls: "1", user: {}, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: true })
-  assert.deepEqual([inHandoff.tier, inHandoff.fallback], ["pm", undefined])
-  // 用户显式设置不受兜底影响
-  assert.equal(resolve({ cls: "1", user: { "1": "pm" }, hostEffect: "allow", hostMatched: true, pmOnline: true, handoff: false }).tier, "pm")
-  // 类 2 到 4 不受这条兜底影响
-  assert.equal(resolve({ cls: "3", user: {}, hostEffect: "allow", hostMatched: false, pmOnline: true, handoff: false }).tier, "pm")
-})
-
 test("设置解析只收合法项；弹窗正文不超过四行", () => {
   assert.deepEqual(parseClasses({ "1": "human", "3": "silent", "7": "pm", "2": "maybe" }), { "1": "human", "3": "silent" })
   assert.deepEqual(parseClasses(undefined), {})

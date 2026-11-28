@@ -137,14 +137,3 @@
 2. 弹窗：`src/index.ts` 的 `POPUP_TEXT`（标题、按钮），正文里的固定措辞在 `src/classes.ts` `promptBody()`（目前只有「…另 N 项」）。
 
 验收截图在 `tmp/i18n/`（未入库）。
-
-## 11. 案头交办一列（2026-11-27，铭培定）
-
-产品意图：一阶段是普通设置（例如 5、6 放行，1–4 问）；二阶段是对 PM 代管的案头交办再放宽（例如只有类 1 要本人批，2–4 交给 PM），子线程里的事希望少干预。
-
-- 配置：settings.json 新增 `handoffClasses`，只存显式选过的类；设置窗口最右一列「案头交办时」，选「同左」即删掉该类，和普通会话一样判
-- 判定（`resolve()`）：宿主 deny → 案头交办且 `handoffClasses` 有这一类 → 原有各条。来源记 `handoff`，台账多 `handoff: true`
-- 认交办：会话标题以 🦞 开头（案头建会话时加上，收件箱也靠它）；查不到会话时不用案头一列
-- 兜底补一条：类 1 经宿主 allow 降到 pm，而这不是案头交办（`handoff === false`），没有 PM 复核，转人工，`fallback: "class1-no-reviewer"`。原方案 A（案头离线转人工）不变
-- 案头侧（docket 仓库 `docket/permissions.py`）已接上：每 10 秒写心跳 `pm-online`；读台账，把交办会话里 pm/human/deny 的判定记到交办上，pm 档放行的在 PM 核实时交它复核；`pending/` 里等人的批次算作活动，看门狗不当它卡住
-- 改动需要完全退出并重开 OpenCode 才生效（插件在启动时加载）；设置窗口改的是文件，即时生效

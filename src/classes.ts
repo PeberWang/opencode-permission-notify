@@ -11,7 +11,7 @@ import { isAbsolute, resolve as resolvePath } from "node:path"
 export type Effect = "allow" | "ask" | "deny"
 export type Tier = "human" | "pm" | "silent"
 export type ClassID = "1" | "2" | "3" | "4" | "5" | "6"
-export type Source = "default" | "user" | "host" | "handoff"
+export type Source = "default" | "user" | "host"
 
 export const TIERS: readonly Tier[] = ["human", "pm", "silent"]
 export const CLASS_IDS: readonly ClassID[] = ["1", "2", "3", "4", "5", "6"]
@@ -355,8 +355,8 @@ export interface Resolution {
   tier: Tier | "deny"
   source: Source
   why: string
-  /** 兜底改档的原因：类 1 落到 pm，而案头离线（方案 A），或这不是案头交办、没有 PM 复核 */
-  fallback?: "class1-pm-offline" | "class1-no-reviewer"
+  /** 兜底改档的原因；目前只有方案 A：类 1 落到 pm 而案头离线，转人工 */
+  fallback?: "class1-pm-offline"
 }
 
 /** 更省事的一档：human → pm → silent */
@@ -372,11 +372,7 @@ export function lighter(tier: Tier): Tier {
  * 4. 宿主没有匹配规则，才用默认档位。
  * 通配 allow（如 shell * allow）按第 3 条处理，不当成用户点名允许。
  *
- * 案头交办（会话标题以 🦞 开头）另有一层：用户在「案头交办时」一列显式设过的档位，排在宿主 deny 之后、
- * 其余各条之前。没设过的类跟普通会话一样判。这是第二阶段的调节：同一类事，PM 代管时可以少问人。
- *
- * 兜底：类 1 经宿主放行降到 pm 时，如果案头不在线（方案 A），或这根本不是案头交办（没有 PM 复核），
- * 改为 human。用户显式设置的档位（普通一列或案头一列）不受影响。
+ * 方案 A 兜底：类 1 经宿主放行降到 pm、而案头不在线时，改为 human（用户显式设置的档位不受影响）。
  * 回退到方案 C（离线照旧放行）：调用方传 pmOnline: true 或去掉这段。
  */
 export function resolve(input: {
@@ -388,23 +384,10 @@ export function resolve(input: {
   hostMatched: boolean
   /** 案头是否在线；缺省按在线，不触发兜底 */
   pmOnline?: boolean
-  /** 这是不是案头交办的会话；缺省（不知道）不触发「没有 PM 复核」的兜底 */
-  handoff?: boolean
-  /** 用户在「案头交办时」一列显式设过的档位 */
-  handoffUser?: Partial<Record<ClassID, Tier>>
 }): Resolution {
-  const own = input.handoff ? input.handoffUser?.[input.cls] : undefined
-  if (own && input.hostEffect !== "deny") {
-    return { tier: own, source: "handoff", why: `案头交办：用户设置类 ${input.cls} 为 ${own}` }
-  }
   const r = merge(input)
-  if (r.tier === "pm" && input.cls === "1" && r.source !== "user") {
-    if (input.pmOnline === false) {
-      return { tier: "human", source: r.source, why: `${r.why}；案头离线，类 1 转人工`, fallback: "class1-pm-offline" }
-    }
-    if (input.handoff === false) {
-      return { tier: "human", source: r.source, why: `${r.why}；不是案头交办，没有 PM 复核，类 1 转人工`, fallback: "class1-no-reviewer" }
-    }
+  if (r.tier === "pm" && input.cls === "1" && r.source !== "user" && input.pmOnline === false) {
+    return { tier: "human", source: r.source, why: `${r.why}；案头离线，类 1 转人工`, fallback: "class1-pm-offline" }
   }
   return r
 }
